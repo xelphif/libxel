@@ -68,15 +68,9 @@ void _vec_grow(void **v, size_t n, size_t t) {
 
   if (n <= m->allocated - m->used) return;
 
-  assert(n <= SIZE_MAX - m->used);
+  assert(n <= SIZE_MAX - m->allocated * 2);
 
-  size_t need = m->used + n;
-  // if doubling wraps around, the result is always less than need
-  size_t cap = m->allocated * 2;
-
-  if (cap < need) cap = need;
-
-  setcap(v, cap, t);
+  setcap(v, m->allocated * 2 + n, t);
 }
 
 /*
