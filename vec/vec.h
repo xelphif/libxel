@@ -42,7 +42,12 @@ void _vec_grow(void **v, size_t n, size_t t);
 #define vec_reserve(v, n) (_vec_grow((void **)&(v), (n), sizeof(*(v))))
 
 /* Push element to the end of the array and return element */
-#define vec_push(v, e) (vec_reserve((v), 1), (v)[vec_meta((v))->used++] = (e))
+#define vec_push(v, e)                                                         \
+  ({                                                                           \
+    typeof(*(v)) e_ = (e);                                                     \
+    vec_reserve((v), 1);                                                       \
+    (v)[vec_meta((v))->used++] = e_;                                           \
+  })
 
 /*
  * Pop element from the end of the vector and return element.
