@@ -429,6 +429,20 @@ INVAR_PROPERTY(push_zero_capacity) {
   return vec_len(h->v) == 1 && valid(h->v) && h->v[0] == 1;
 }
 
+/* Operations which accept a null vector treat it as empty. */
+INVAR_PROPERTY(null_is_empty) {
+  int *v = NULL;
+  vec_init(&v);
+
+  vec_destroy(v);
+  if (v) return false;
+  vec_destroy(v);
+
+  int *p = vec_peek(v);
+
+  return vec_is_empty(v) && vec_cap(v) == 0 && !p;
+}
+
 /*
  * Properties: macro arguments
  *   vec's operations are macros, so an argument that is an expression can be
@@ -566,6 +580,11 @@ static bool halts(void (*fn)(int *, size_t), int *v, size_t n) {
   return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
 
+static void do_init(int *, size_t n) {
+  int *v = NULL;
+  vec_init_n(&v, n);
+}
+
 static void do_pop(int *v, size_t) { (void)vec_pop(v); }
 static void do_insert(int *v, size_t i) { vec_insert(v, i, 0); }
 static void do_remove(int *v, size_t i) { (void)vec_remove(v, i); }
@@ -593,6 +612,13 @@ INVAR_PROPERTY(remove_past_end_halts) {
 }
 
 /* A capacity whose size in bytes does not fit in size_t must be refused. */
+INVAR_PROPERTY(init_overflow_halts) {
+  size_t n = SIZE_MAX / sizeof(int) + 1 + invar_draw_u32(ctx);
+  invar_note(ctx, "init with %zu", n);
+
+  return halts(do_init, NULL, n);
+}
+
 INVAR_PROPERTY(reserve_overflow_halts) {
   struct handle *h = genvec(ctx);
   size_t         n = SIZE_MAX - invar_draw_u32(ctx);
@@ -617,6 +643,7 @@ static const struct invar_property props[] = {
     INVAR_PROP(reserve_promise),
     // Draws nothing, so one trial is exhaustive and there is nothing to shrink.
     INVAR_PROP(push_zero_capacity, .trials = 1, .replays = -1),
+    INVAR_PROP(null_is_empty, .trials = 1),
 
     INVAR_PROP(push_expression),
     INVAR_PROP(append_expression),
@@ -632,6 +659,7 @@ static const struct invar_property props[] = {
     INVAR_PROP(pop_empty_halts),
     INVAR_PROP(insert_past_end_halts),
     INVAR_PROP(remove_past_end_halts),
+    INVAR_PROP(init_overflow_halts),
     // The timeout must outlast the alarm in halts, and a hang shrinks slowly.
     INVAR_PROP(reserve_overflow_halts, .timeout = 2, .replays = -1),
     {0},
