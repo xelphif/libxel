@@ -260,9 +260,6 @@ static bool step(struct invar_context *ctx, struct handle *h, struct model *m) {
   }
   case SHRINK_TO:
   case SHRINK_TO_FIT: {
-    // Capacity zero is left to push_zero_capacity. A hang here would hide every
-    // other failure, and takes a full timeout per shrink attempt.
-    if (n == 0) return true;
     size_t k = op == SHRINK_TO ? genindex(ctx, m->cap + 1) : 0;
 
     if (op == SHRINK_TO) {
