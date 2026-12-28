@@ -1,0 +1,8 @@
+-std=gnu23
+-Ivec
+-Wall
+-Wextra
+-Wpedantic
+-Wshadow
+-Wstrict-prototypes
+-Wno-gnu-statement-expression
