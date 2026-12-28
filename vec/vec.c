@@ -61,5 +61,4 @@ void _vec_shrink_to(void **v, size_t n, size_t t) {
   *v = m + 1;
 }
 
-
 void _vec_destroy(void *v) { free(vec_meta(v)); }

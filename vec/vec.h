@@ -14,13 +14,13 @@ struct vec {
 };
 
 /* Calculate offset for metadata header */
-#define vec_meta(v) ((struct vec *)(((void *)(v)) - sizeof(struct vec)))
+#define vec_meta(v) ((struct vec *)(v) - 1)
 #define vec_len(v) ((v) ? vec_meta((v))->used : 0)
 #define vec_cap(v) ((v) ? vec_meta((v))->allocated : 0)
 
 #define vec_is_empty(v) (vec_len((v)) == 0)
 
-#define vec_peek(v) ((v) ? &(v)[vec_len((v)) - 1] : (void) 0)
+#define vec_peek(v) ((v) ? &(v)[vec_len((v)) - 1] : (void)0)
 
 /*
  * Initialize a vector from a null pointer. If a size hint is not provided use
@@ -38,7 +38,7 @@ void _vec_grow(void **v, size_t n, size_t t);
 #define vec_maybe_grow(v, n)                                                   \
   (!(vec_meta((v))->allocated >= vec_meta((v))->used + (n))                    \
        ? _vec_grow((void **)&(v), (n), sizeof(*(v)))                           \
-       : (void) 0)
+       : (void)0)
 
 #define vec_reserve(v, n) (vec_maybe_grow((v), (n)))
 
