@@ -26,18 +26,21 @@ void _vec_init(void **v, size_t n, size_t t) {
 }
 
 /*
- * Grow array to fit new elements.
+ * Grow vector to fit `n` more elements. Doubling keeps a push amortized, unless
+ * it is still not enough (e.g. when starting from a capacity of zero).
  */
 void _vec_grow(void **v, size_t n, size_t t) {
   struct vec *m = vec_meta(*v);
+  size_t need = m->used + n;
+  size_t cap = m->allocated * 2;
 
-  /* Shift until an appropriate size is found to fit the new elements */
-  while (m->allocated < m->used + n) m->allocated <<= 1;
+  if (cap < need) cap = need;
 
-  /* Reallocate based on calculated size and update pointer */
-  m = realloc(m, sizeof(struct vec) + m->allocated * t);
+  m = realloc(m, sizeof(struct vec) + cap * t);
 
   assert(m);
+
+  m->allocated = cap;
 
   *v = m + 1;
 }
