@@ -130,4 +130,17 @@ void *_vec_resize(void **v, size_t n, size_t t) {
   return vlast(*v, t);
 }
 
+/*
+ * Copy `n` elements from `src` to the end of the vector, returning the first
+ * new element.
+ */
+void *_vec_append(void **v, const void *src, size_t n, size_t t) {
+  void *dst = _vec_extend(v, n, t);
+
+  // src may be a null pointer when there is nothing to copy
+  if (n) memcpy(dst, src, n * t);
+
+  return dst;
+}
+
 void _vec_destroy(void *v) { free(vec_meta(v)); }

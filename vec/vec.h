@@ -97,12 +97,14 @@ void *_vec_extend(void **v, size_t n, size_t t);
 #define vec_extend(v, n)                                                       \
   ((typeof(v))_vec_extend((void **)&(v), (n), sizeof(*(v))))
 
+void *_vec_append(void **v, const void *src, size_t n, size_t t);
 /*
- * Append `n` elements from a src pointer to the end of the vector.
- * Returns point to vector.
+ * Append `n` elements from a src pointer to the end of the vector. `src` must
+ * have the same element type, and must not point into the vector itself.
+ * Returns a pointer to the first new element.
  */
 #define vec_append(v, src, n)                                                  \
-  (memcpy(vec_extend((v), (n)), (src), (n) * sizeof(*(src))))
+  ((typeof(v))_vec_append((void **)&(v), (src), (n), sizeof(*(v))))
 
 void *_vec_truncate(void *v, size_t n, size_t t);
 /*
