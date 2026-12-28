@@ -112,13 +112,13 @@ void *_vec_truncate(void *v, size_t n, size_t t);
  */
 #define vec_truncate(v, n) ((typeof(v))_vec_truncate((v), (n), sizeof(*(v))))
 
+void *_vec_resize(void **v, size_t n, size_t t);
 /*
- * Resize length of vector to `n`. Returns a pointer to the final element in
- * the vector.
+ * Resize length of vector to `n`. Any new elements are indeterminate. Returns a
+ * pointer to the final element, or NULL if the vector is empty.
  */
 #define vec_resize(v, n)                                                       \
-  ((n) > vec_meta((v))->used ? vec_extend((v), n - vec_meta((v))->used)        \
-                             : vec_truncate((v), (n)))
+  ((typeof(v))_vec_resize((void **)&(v), (n), sizeof(*(v))))
 
 /*
  * Set length to zero. This does not affect capacity.

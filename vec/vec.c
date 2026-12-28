@@ -117,4 +117,17 @@ void *_vec_truncate(void *v, size_t n, size_t t) {
   return vlast(v, t);
 }
 
+/*
+ * Set length to `n`, returning the final element.
+ */
+void *_vec_resize(void **v, size_t n, size_t t) {
+  size_t len = vec_meta(*v)->used;
+
+  if (n > len) _vec_grow(v, n - len, t);
+
+  vec_meta(*v)->used = n;
+
+  return vlast(*v, t);
+}
+
 void _vec_destroy(void *v) { free(vec_meta(v)); }
