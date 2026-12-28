@@ -33,18 +33,16 @@ void _vec_init(void **v, size_t n, size_t t);
 void _vec_destroy(void *v);
 #define vec_destroy(v) (_vec_destroy((void *)(v)), (v) = NULL)
 
-/* Grow vector if necessary */
 void _vec_grow(void **v, size_t n, size_t t);
-#define vec_maybe_grow(v, n)                                                   \
-  (!(vec_meta((v))->allocated >= vec_meta((v))->used + (n))                    \
-       ? _vec_grow((void **)&(v), (n), sizeof(*(v)))                           \
-       : (void)0)
-
-#define vec_reserve(v, n) (vec_maybe_grow((v), (n)))
+/*
+ * Grow capacity to fit at least `n` more elements. If they already fit, this is
+ * a no-op.
+ * Panics if the new capacity is too large to allocate.
+ */
+#define vec_reserve(v, n) (_vec_grow((void **)&(v), (n), sizeof(*(v))))
 
 /* Push element to the end of the array and return element */
-#define vec_push(v, e)                                                         \
-  (vec_maybe_grow((v), 1), (v)[vec_meta((v))->used++] = (e))
+#define vec_push(v, e) (vec_reserve((v), 1), (v)[vec_meta((v))->used++] = (e))
 
 /*
  * Pop element from the end of the vector and return element.
@@ -58,7 +56,7 @@ void _vec_grow(void **v, size_t n, size_t t);
  * Panics if `i` is greater than the length of the vector.
  */
 #define vec_insert(v, i, e)                                                    \
-  (assert(!(vec_meta((v))->used < (i))), vec_maybe_grow((v), 1),               \
+  (assert(!(vec_meta((v))->used < (i))), vec_reserve((v), 1),                  \
    memmove((v) + (i) + 1, (v) + (i),                                           \
            (vec_meta((v))->used++ - (i)) * sizeof(*(v))),                      \
    (v)[(i)] = e)
@@ -99,7 +97,7 @@ void _vec_shrink_to(void **v, size_t n, size_t t);
  * Extend vector by `n` elements. Returns a pointer to the first new element.
  */
 #define vec_extend(v, n)                                                       \
-  (vec_maybe_grow((v), (n)), &(v)[(vec_meta((v))->used += n) - n])
+  (vec_reserve((v), (n)), &(v)[(vec_meta((v))->used += n) - n])
 
 /*
  * Append `n` elements from a src pointer to the end of the vector.

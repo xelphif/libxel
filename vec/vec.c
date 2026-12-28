@@ -1,8 +1,19 @@
+#include <stdint.h>
 #include <stdlib.h>
 
 #include "vec.h"
 
 #define INIT_ALLOC 16
+
+/*
+ * Size in bytes of a vector with capacity `n`. Panics if it does not fit in
+ * size_t.
+ */
+static size_t vsize(size_t n, size_t t) {
+  assert(n <= (SIZE_MAX - sizeof(struct vec)) / t);
+
+  return sizeof(struct vec) + n * t;
+}
 
 /*
  * Initialize a new vector from a null pointer.
@@ -14,7 +25,7 @@ void _vec_init(void **v, size_t n, size_t t) {
   n = n ? n : INIT_ALLOC;
 
   /* Allocate enough for the array header and an initial capacity */
-  *v = malloc(sizeof(struct vec) + n * t);
+  *v = malloc(vsize(n, t));
 
   struct vec *m = *v;
 
@@ -26,17 +37,24 @@ void _vec_init(void **v, size_t n, size_t t) {
 }
 
 /*
- * Grow vector to fit `n` more elements. Doubling keeps a push amortized, unless
- * it is still not enough (e.g. when starting from a capacity of zero).
+ * Grow vector to fit `n` more elements, if necessary. Doubling keeps a push
+ * amortized, unless it is still not enough (e.g. when starting from a capacity
+ * of zero).
  */
 void _vec_grow(void **v, size_t n, size_t t) {
   struct vec *m = vec_meta(*v);
+
+  if (n <= m->allocated - m->used) return;
+
+  assert(n <= SIZE_MAX - m->used);
+
   size_t need = m->used + n;
+  // if doubling wraps around, the result is always less than need
   size_t cap = m->allocated * 2;
 
   if (cap < need) cap = need;
 
-  m = realloc(m, sizeof(struct vec) + cap * t);
+  m = realloc(m, vsize(cap, t));
 
   assert(m);
 
@@ -57,7 +75,7 @@ void _vec_shrink_to(void **v, size_t n, size_t t) {
   /* Set capacity to current amount of elements */
   m->allocated = n;
 
-  m = realloc(m, sizeof(struct vec) + m->allocated * t);
+  m = realloc(m, vsize(m->allocated, t));
 
   assert(m);
 
