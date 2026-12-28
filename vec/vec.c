@@ -64,20 +64,20 @@ void _vec_grow(void **v, size_t n, size_t t) {
 }
 
 /*
- * Shrink vector to fit elements.
+ * Shrink capacity to `n`, or to the length if `n` is smaller.
  */
 void _vec_shrink_to(void **v, size_t n, size_t t) {
   struct vec *m = vec_meta(*v);
 
-  /* If vector is already at capacity, do nothing */
-  if (!(m->allocated > n)) return;
+  if (n < m->used) n = m->used;
 
-  /* Set capacity to current amount of elements */
-  m->allocated = n;
+  if (n >= m->allocated) return;
 
-  m = realloc(m, vsize(m->allocated, t));
+  m = realloc(m, vsize(n, t));
 
   assert(m);
+
+  m->allocated = n;
 
   *v = m + 1;
 }

@@ -81,17 +81,13 @@ void _vec_shrink_to(void **v, size_t n, size_t t);
  * length of the vector. If the current capacity is less than `n`, this is a
  * no-op.
  */
-#define vec_shrink_to(v, n)                                                    \
-  ((void)_vec_shrink_to((void **)&(v),                                         \
-                        (n) > vec_meta((v))->used ? (n) : vec_meta((v))->used, \
-                        sizeof(*(v))))
+#define vec_shrink_to(v, n) (_vec_shrink_to((void **)&(v), (n), sizeof(*(v))))
 
 /*
  * Shrink capacity to the length of the vector. If the length is already equal
  * to the capacity, this is a no-op.
  */
-#define vec_shrink_to_fit(v)                                                   \
-  ((void)_vec_shrink_to((void **)&(v), vec_meta((v))->used, sizeof(*(v))))
+#define vec_shrink_to_fit(v) (vec_shrink_to((v), 0))
 
 /*
  * Extend vector by `n` elements. Returns a pointer to the first new element.
