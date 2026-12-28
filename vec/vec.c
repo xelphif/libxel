@@ -16,6 +16,15 @@ static size_t vsize(size_t n, size_t t) {
 }
 
 /*
+ * Pointer to the final element, or NULL if there is none.
+ */
+static void *vlast(void *v, size_t t) {
+  size_t len = vec_meta(v)->used;
+
+  return len ? (char *)v + (len - 1) * t : NULL;
+}
+
+/*
  * Initialize a new vector from a null pointer.
  * If the size hint `n` is not provided, use INIT_ALLOC.
  */
@@ -95,6 +104,17 @@ void *_vec_extend(void **v, size_t n, size_t t) {
   m->used += n;
 
   return (char *)*v + len * t;
+}
+
+/*
+ * Reduce length to `n`, returning the final element.
+ */
+void *_vec_truncate(void *v, size_t n, size_t t) {
+  struct vec *m = vec_meta(v);
+
+  if (n < m->used) m->used = n;
+
+  return vlast(v, t);
 }
 
 void _vec_destroy(void *v) { free(vec_meta(v)); }

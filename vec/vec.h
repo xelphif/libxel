@@ -104,14 +104,13 @@ void *_vec_extend(void **v, size_t n, size_t t);
 #define vec_append(v, src, n)                                                  \
   (memcpy(vec_extend((v), (n)), (src), (n) * sizeof(*(src))))
 
+void *_vec_truncate(void *v, size_t n, size_t t);
 /*
  * Reduces the length of the vector to `n`. If `n` is greater than or equal to
- * the length, this is a no-op. Returns a pointer to the last element.
+ * the length, this is a no-op. Returns a pointer to the final element, or NULL
+ * if the vector is empty.
  */
-#define vec_truncate(v, n)                                                     \
-  (&(v)[((n) < vec_meta((v))->used ? (vec_meta((v))->used = n)                 \
-                                   : (vec_meta((v))->used)) -                  \
-        1])
+#define vec_truncate(v, n) ((typeof(v))_vec_truncate((v), (n), sizeof(*(v))))
 
 /*
  * Resize length of vector to `n`. Returns a pointer to the final element in
