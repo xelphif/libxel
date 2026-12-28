@@ -458,6 +458,29 @@ INVAR_PROPERTY(remove_expression) {
   return x == mremove(&m, m.len - 1) && same(h->v, &m);
 }
 
+/* push(|s|) where the element is written as vec_len(v). */
+INVAR_PROPERTY(push_expression) {
+  struct handle *h = genvec(ctx);
+  struct model   m = snapshot(h->v);
+
+  vec_push(h->v, (int)vec_len(h->v));
+  minsert(&m, m.len, m.len);
+
+  return same(h->v, &m);
+}
+
+/* Append a copy of s, where the amount is written as vec_len(v). */
+INVAR_PROPERTY(append_expression) {
+  struct handle *h = genvec(ctx);
+  struct model   m = snapshot(h->v);
+
+  vec_append(h->v, m.s, vec_len(h->v));
+  memcpy(m.s + m.len, m.s, m.len * sizeof(int));
+  m.len *= 2;
+
+  return same(h->v, &m);
+}
+
 /* extend(a + b) returns the first new element. */
 INVAR_PROPERTY(extend_expression) {
   struct handle *h   = genvec(ctx);
@@ -586,6 +609,8 @@ static const struct invar_property props[] = {
     // Draws nothing, so one trial is exhaustive and there is nothing to shrink.
     INVAR_PROP(push_zero_capacity, .trials = 1, .replays = -1),
 
+    INVAR_PROP(push_expression),
+    INVAR_PROP(append_expression),
     INVAR_PROP(insert_expression),
     INVAR_PROP(remove_expression),
     INVAR_PROP(extend_expression),
