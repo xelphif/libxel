@@ -89,11 +89,13 @@ void _vec_shrink_to(void **v, size_t n, size_t t);
  */
 #define vec_shrink_to_fit(v) (vec_shrink_to((v), 0))
 
+void *_vec_extend(void **v, size_t n, size_t t);
 /*
- * Extend vector by `n` elements. Returns a pointer to the first new element.
+ * Extend vector by `n` indeterminate elements. Returns a pointer to the first
+ * new element.
  */
 #define vec_extend(v, n)                                                       \
-  (vec_reserve((v), (n)), &(v)[(vec_meta((v))->used += n) - n])
+  ((typeof(v))_vec_extend((void **)&(v), (n), sizeof(*(v))))
 
 /*
  * Append `n` elements from a src pointer to the end of the vector.

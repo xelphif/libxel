@@ -83,4 +83,18 @@ void _vec_shrink_to(void **v, size_t n, size_t t) {
   setcap(v, n, t);
 }
 
+/*
+ * Extend length by `n`, returning the first new element.
+ */
+void *_vec_extend(void **v, size_t n, size_t t) {
+  _vec_grow(v, n, t);
+
+  struct vec *m = vec_meta(*v);
+  size_t len = m->used;
+
+  m->used += n;
+
+  return (char *)*v + len * t;
+}
+
 void _vec_destroy(void *v) { free(vec_meta(v)); }
