@@ -6,6 +6,17 @@
 
 /*
  * Dynamic array implementation that preserves type safety and array indexing.
+ *
+ * A vector is a pointer to its first element, and its metadata is stored right
+ * before that. It begins as a null pointer, which must be initialized before
+ * use. Only vec_len, vec_cap, vec_is_empty, vec_peek, and vec_destroy accept a
+ * null vector.
+ *
+ * - `v` is evaluated more than once, so it must be a variable or a field and
+ *   not an expression with side effects. Any other argument is evaluated once.
+ * - Growing or shrinking capacity may move the vector, which invalidates any
+ *   pointers to its elements.
+ * - Panics are asserts, and are therefore lost when compiling with NDEBUG.
  */
 
 struct vec {
