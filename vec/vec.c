@@ -37,6 +37,19 @@ void _vec_init(void **v, size_t n, size_t t) {
 }
 
 /*
+ * Reallocate vector with a capacity of exactly `n`.
+ */
+static void setcap(void **v, size_t n, size_t t) {
+  struct vec *m = realloc(vec_meta(*v), vsize(n, t));
+
+  assert(m);
+
+  m->allocated = n;
+
+  *v = m + 1;
+}
+
+/*
  * Grow vector to fit `n` more elements, if necessary. Doubling keeps a push
  * amortized, unless it is still not enough (e.g. when starting from a capacity
  * of zero).
@@ -54,13 +67,7 @@ void _vec_grow(void **v, size_t n, size_t t) {
 
   if (cap < need) cap = need;
 
-  m = realloc(m, vsize(cap, t));
-
-  assert(m);
-
-  m->allocated = cap;
-
-  *v = m + 1;
+  setcap(v, cap, t);
 }
 
 /*
@@ -73,13 +80,7 @@ void _vec_shrink_to(void **v, size_t n, size_t t) {
 
   if (n >= m->allocated) return;
 
-  m = realloc(m, vsize(n, t));
-
-  assert(m);
-
-  m->allocated = n;
-
-  *v = m + 1;
+  setcap(v, n, t);
 }
 
 void _vec_destroy(void *v) { free(vec_meta(v)); }
