@@ -140,6 +140,6 @@ void *_vec_resize(void **v, size_t n, size_t t);
 /*
  * Set length to zero. This does not affect capacity.
  */
-#define vec_clear(v) (&(v)[vec_meta((v))->used = 0])
+#define vec_clear(v) ((void)(vec_meta((v))->used = 0))
 
 #endif
