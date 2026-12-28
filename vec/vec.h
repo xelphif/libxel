@@ -1,7 +1,6 @@
 #ifndef VEC_H
 #define VEC_H
 
-#include <assert.h>
 #include <string.h>
 
 /*
@@ -16,7 +15,6 @@
  *   not an expression with side effects. Any other argument is evaluated once.
  * - Growing or shrinking capacity may move the vector, which invalidates any
  *   pointers to its elements.
- * - Panics are asserts, and are therefore lost when compiling with NDEBUG.
  */
 
 struct vec {
@@ -24,10 +22,14 @@ struct vec {
   size_t allocated;
 };
 
+[[noreturn]] void _vec_panic(const char *expr, const char *file, int line);
+/* Like assert, but not disabled by NDEBUG */
+#define vec_assert(e) ((e) ? (void)0 : _vec_panic(#e, __FILE__, __LINE__))
+
 /* Calculate offset for metadata header */
 #define vec_meta(v) ((struct vec *)(v) - 1)
-#define vec_len(v) ((v) ? vec_meta((v))->used : 0)
-#define vec_cap(v) ((v) ? vec_meta((v))->allocated : 0)
+#define vec_len(v)  ((v) ? vec_meta((v))->used : 0)
+#define vec_cap(v)  ((v) ? vec_meta((v))->allocated : 0)
 
 #define vec_is_empty(v) (vec_len((v)) == 0)
 
@@ -55,34 +57,35 @@ void _vec_grow(void **v, size_t n, size_t t);
 #define vec_reserve(v, n) (_vec_grow((void **)&(v), (n), sizeof(*(v))))
 
 /* Push element to the end of the array and return element */
-#define vec_push(v, e)                                                         \
-  ({                                                                           \
-    typeof(*(v)) e_ = (e);                                                     \
-    vec_reserve((v), 1);                                                       \
-    (v)[vec_meta((v))->used++] = e_;                                           \
+#define vec_push(v, e)               \
+  ({                                 \
+    typeof(*(v)) e_ = (e);           \
+    vec_reserve((v), 1);             \
+    (v)[vec_meta((v))->used++] = e_; \
   })
 
 /*
  * Pop element from the end of the vector and return element.
  * Panics if attempting to pop from an empty vector.
  */
-#define vec_pop(v) (assert(vec_meta((v))->used > 0), (v)[--vec_meta((v))->used])
+#define vec_pop(v) \
+  (vec_assert(vec_meta((v))->used > 0), (v)[--vec_meta((v))->used])
 
 /*
  * Insert an element `e` at an index `i`, shifting all elements after `i` to the
  * right. Returns the inserted element.
  * Panics if `i` is greater than the length of the vector.
  */
-#define vec_insert(v, i, e)                                                    \
-  ({                                                                           \
-    size_t i_ = (i);                                                           \
-    typeof(*(v)) e_ = (e);                                                     \
-    assert(i_ <= vec_meta((v))->used);                                         \
-    vec_reserve((v), 1);                                                       \
-    memmove((v) + i_ + 1, (v) + i_,                                            \
-            (vec_meta((v))->used - i_) * sizeof(*(v)));                        \
-    vec_meta((v))->used++;                                                     \
-    (v)[i_] = e_;                                                              \
+#define vec_insert(v, i, e)                             \
+  ({                                                    \
+    size_t       i_ = (i);                              \
+    typeof(*(v)) e_ = (e);                              \
+    vec_assert(i_ <= vec_meta((v))->used);              \
+    vec_reserve((v), 1);                                \
+    memmove((v) + i_ + 1, (v) + i_,                     \
+            (vec_meta((v))->used - i_) * sizeof(*(v))); \
+    vec_meta((v))->used++;                              \
+    (v)[i_] = e_;                                       \
   })
 
 /*
@@ -90,15 +93,15 @@ void _vec_grow(void **v, size_t n, size_t t);
  * removed element.
  * Panics if `i` is greater than or equal to the length of the vector.
  */
-#define vec_remove(v, i)                                                       \
-  ({                                                                           \
-    size_t i_ = (i);                                                           \
-    assert(i_ < vec_meta((v))->used);                                          \
-    typeof(*(v)) e_ = (v)[i_];                                                 \
-    vec_meta((v))->used--;                                                     \
-    memmove((v) + i_, (v) + i_ + 1,                                            \
-            (vec_meta((v))->used - i_) * sizeof(*(v)));                        \
-    e_;                                                                        \
+#define vec_remove(v, i)                                \
+  ({                                                    \
+    size_t i_ = (i);                                    \
+    vec_assert(i_ < vec_meta((v))->used);               \
+    typeof(*(v)) e_ = (v)[i_];                          \
+    vec_meta((v))->used--;                              \
+    memmove((v) + i_, (v) + i_ + 1,                     \
+            (vec_meta((v))->used - i_) * sizeof(*(v))); \
+    e_;                                                 \
   })
 
 void _vec_shrink_to(void **v, size_t n, size_t t);

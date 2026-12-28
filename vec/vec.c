@@ -1,16 +1,22 @@
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "vec.h"
 
 #define INIT_ALLOC 16
 
+void _vec_panic(const char *expr, const char *file, int line) {
+  fprintf(stderr, "%s:%d: vec: panic: %s\n", file, line, expr);
+  abort();
+}
+
 /*
  * Size in bytes of a vector with capacity `n`. Panics if it does not fit in
  * size_t.
  */
 static size_t vsize(size_t n, size_t t) {
-  assert(n <= (SIZE_MAX - sizeof(struct vec)) / t);
+  vec_assert(n <= (SIZE_MAX - sizeof(struct vec)) / t);
 
   return sizeof(struct vec) + n * t;
 }
@@ -29,16 +35,16 @@ static void *vlast(void *v, size_t t) {
  * If the size hint `n` is not provided, use INIT_ALLOC.
  */
 void _vec_init(void **v, size_t n, size_t t) {
-  assert(!*v);
+  vec_assert(!*v);
 
   n = n ? n : INIT_ALLOC;
 
   /* Allocate enough for the array header and an initial capacity */
   struct vec *m = malloc(vsize(n, t));
 
-  assert(m);
+  vec_assert(m);
 
-  m->used = 0;
+  m->used      = 0;
   m->allocated = n;
 
   /* Point to the first element in the array to preserve indexing */
@@ -51,7 +57,7 @@ void _vec_init(void **v, size_t n, size_t t) {
 static void setcap(void **v, size_t n, size_t t) {
   struct vec *m = realloc(vec_meta(*v), vsize(n, t));
 
-  assert(m);
+  vec_assert(m);
 
   m->allocated = n;
 
@@ -68,7 +74,7 @@ void _vec_grow(void **v, size_t n, size_t t) {
 
   if (n <= m->allocated - m->used) return;
 
-  assert(n <= SIZE_MAX - m->allocated * 2);
+  vec_assert(n <= SIZE_MAX - m->allocated * 2);
 
   setcap(v, m->allocated * 2 + n, t);
 }

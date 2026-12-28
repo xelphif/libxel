@@ -6,10 +6,6 @@
  * which plays the role of s.
  */
 
-#ifdef NDEBUG
-#error "vec's preconditions are asserts, do not build this with NDEBUG"
-#endif
-
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
