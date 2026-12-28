@@ -57,14 +57,20 @@ void _vec_grow(void **v, size_t n, size_t t);
 
 /*
  * Insert an element `e` at an index `i`, shifting all elements after `i` to the
- * right.
+ * right. Returns the inserted element.
  * Panics if `i` is greater than the length of the vector.
  */
 #define vec_insert(v, i, e)                                                    \
-  (assert(!(vec_meta((v))->used < (i))), vec_reserve((v), 1),                  \
-   memmove((v) + (i) + 1, (v) + (i),                                           \
-           (vec_meta((v))->used++ - (i)) * sizeof(*(v))),                      \
-   (v)[(i)] = e)
+  ({                                                                           \
+    size_t i_ = (i);                                                           \
+    typeof(*(v)) e_ = (e);                                                     \
+    assert(i_ <= vec_meta((v))->used);                                         \
+    vec_reserve((v), 1);                                                       \
+    memmove((v) + i_ + 1, (v) + i_,                                            \
+            (vec_meta((v))->used - i_) * sizeof(*(v)));                        \
+    vec_meta((v))->used++;                                                     \
+    (v)[i_] = e_;                                                              \
+  })
 
 /*
  * Remove element at index `i` and shift remaining elements to the left. Return
