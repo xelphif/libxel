@@ -143,4 +143,6 @@ void *_vec_append(void **v, const void *src, size_t n, size_t t) {
   return dst;
 }
 
-void _vec_destroy(void *v) { free(vec_meta(v)); }
+void _vec_destroy(void *v) {
+  if (v) free(vec_meta(v));
+}

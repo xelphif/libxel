@@ -32,6 +32,7 @@ void _vec_init(void **v, size_t n, size_t t);
 #define vec_init_n(v, n) (_vec_init((void **)(v), (n), sizeof(**(v))))
 
 void _vec_destroy(void *v);
+/* Free vector and set it to null. If it is already null, this is a no-op */
 #define vec_destroy(v) (_vec_destroy((void *)(v)), (v) = NULL)
 
 void _vec_grow(void **v, size_t n, size_t t);
