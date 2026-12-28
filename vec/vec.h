@@ -68,8 +68,7 @@ void _vec_grow(void **v, size_t n, size_t t);
  * Pop element from the end of the vector and return element.
  * Panics if attempting to pop from an empty vector.
  */
-#define vec_pop(v) \
-  (vec_assert(vec_meta((v))->used > 0), (v)[--vec_meta((v))->used])
+#define vec_pop(v) (vec_assert(!vec_is_empty((v))), (v)[--vec_meta((v))->used])
 
 /*
  * Insert an element `e` at an index `i`, shifting all elements after `i` to the
@@ -96,7 +95,7 @@ void _vec_grow(void **v, size_t n, size_t t);
 #define vec_remove(v, i)                                \
   ({                                                    \
     size_t i_ = (i);                                    \
-    vec_assert(i_ < vec_meta((v))->used);               \
+    vec_assert(i_ < vec_len((v)));                      \
     typeof(*(v)) e_ = (v)[i_];                          \
     vec_meta((v))->used--;                              \
     memmove((v) + i_, (v) + i_ + 1,                     \
@@ -154,6 +153,6 @@ void *_vec_resize(void **v, size_t n, size_t t);
 /*
  * Set length to zero. This does not affect capacity.
  */
-#define vec_clear(v) ((void)(vec_meta((v))->used = 0))
+#define vec_clear(v) ((void)vec_truncate((v), 0))
 
 #endif

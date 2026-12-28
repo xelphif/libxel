@@ -74,11 +74,9 @@ void _vec_grow(void **v, size_t n, size_t t) {
  * Shrink capacity to `n`, or to the length if `n` is smaller.
  */
 void _vec_shrink_to(void **v, size_t n, size_t t) {
-  struct vec *m = vec_meta(*v);
+  if (n < vec_len(*v)) n = vec_len(*v);
 
-  if (n < m->used) n = m->used;
-
-  if (n >= m->allocated) return;
+  if (n >= vec_cap(*v)) return;
 
   setcap(v, n, t);
 }
@@ -104,9 +102,7 @@ void *_vec_extend(void **v, size_t n, size_t t) {
  * Reduce length to `n`, returning the final element.
  */
 void *_vec_truncate(void *v, size_t n, size_t t) {
-  struct vec *m = vec_meta(v);
-
-  if (n < m->used) m->used = n;
+  if (n < vec_len(v)) vec_meta(v)->used = n;
 
   return vlast(v, t);
 }
