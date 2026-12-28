@@ -1,0 +1,1304 @@
+/*
+ * invar.c
+ *
+ * Property based testing harness heavily inspired by Hypothesis. The
+ * framework features rudimentary process isolation which allows us to test
+ * freely without bringing the entire harness down. Seeding is derived
+ * deterministically using a SplitMix64 implementation. Randomness sourced from
+ * the mixing function is reduced and stored in shared memory in order to
+ * preserve a run in the event of a crash. This allows us to deterministically
+ * reproduce any run from the seed and iteration of a trial.
+ */
+
+#include <errno.h>
+#include <fnmatch.h>
+#include <getopt.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "invar.h"
+
+#define TAPE_DEFAULT_CAP 8192
+
+#define PROP_DEFAULT_TRIALS  100
+#define PROP_DEFAULT_REPLAYS 10
+
+#define NOTES_LEN 4096
+
+/*
+ * utilities
+ */
+
+[[gnu::format(printf, 3, 4)]] [[noreturn]]
+static void die(const char *filename, int ln, const char *fmt, ...) {
+  va_list args;
+  va_start(args, fmt);
+
+  fprintf(stderr, "%s:%d: ", filename, ln);
+  vfprintf(stderr, fmt, args);
+  fputc('\n', stderr);
+
+  va_end(args);
+  abort();
+}
+
+#define die(fmt, ...) die(__FILE__, __LINE__, fmt __VA_OPT__(, ) __VA_ARGS__)
+
+/* FNV-1a hashing algorithm. Further reading:
+ * https://en.wikipedia.org/wiki/Fowler-Noll-Vo_hash_function */
+static uint64_t hash(const char *str) {
+  uint64_t hash  = 0xcbf29ce484222325; // FNV offset basis
+  uint64_t prime = 0x100000001b3;      // FNV prime
+
+  for (const unsigned char *c = (const unsigned char *)str; *c != '\0'; c++) {
+    hash ^= *c;
+    hash *= prime;
+  }
+
+  return hash;
+}
+
+/*
+ * prng
+ */
+
+/* Get a random number from getentropy. Fallback to unix time if the
+ * getentropy call fails. */
+static uint64_t getseed(void) {
+  uint64_t r = 0;
+  if (getentropy((void *)&r, sizeof(r)) != 0) r = time(NULL) ^ getpid();
+
+  return r;
+}
+
+/* Addressable, stateless PRNG
+ * https://rosettacode.org/wiki/Pseudo-random_numbers/Splitmix64# */
+static uint64_t mix(uint64_t seed, uint64_t index) {
+  uint64_t z = seed + (index + 1) * 0x9e3779b97f4a7c15ULL;
+
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+
+  return z ^ (z >> 31);
+}
+
+/*
+ * base64 (RFC 4648)
+ */
+
+static const char b64[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/* Byte `k` of the word array, little-endian. */
+static uint8_t byteat(const uint64_t w[], size_t k) {
+  return w[k / 8] >> (k % 8 * 8);
+}
+
+/* Characters needed to encode `len` words, excluding the terminator. */
+static size_t b64size(size_t len) { return (len * 8 + 2) / 3 * 4; }
+
+/* Words needed to hold the decoding of `n` characters, an upper bound. */
+static size_t b64words(size_t n) { return n / 4 * 3 / 8; }
+
+/* Encode `len` words into `out`, which must hold b64size(len) + 1 chars.
+ * Returns the number of characters written. */
+static size_t b64enc(char *out, const uint64_t w[], size_t len) {
+  size_t n = len * 8, o = 0;
+
+  for (size_t i = 0; i < n; i += 3) {
+    uint32_t group = (uint32_t)byteat(w, i) << 16;
+    if (i + 1 < n) group |= (uint32_t)byteat(w, i + 1) << 8;
+    if (i + 2 < n) group |= byteat(w, i + 2);
+
+    out[o++] = b64[group >> 18 & 63];
+    out[o++] = b64[group >> 12 & 63];
+    out[o++] = i + 1 < n ? b64[group >> 6 & 63] : '=';
+    out[o++] = i + 2 < n ? b64[group & 63] : '=';
+  }
+
+  out[o] = '\0';
+  return o;
+}
+
+/* Value of a base64 character, or -1 if it is not one. */
+static int sextet(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+/* Decode `n` characters of `in` into `w`, which must hold b64words(n) words.
+ * Fails on bad characters, misplaced padding, or a length that is not a whole
+ * number of words. */
+static bool b64dec(const char *in, size_t n, uint64_t w[], size_t *len) {
+  if (n % 4 != 0) return false;
+
+  size_t pad = 0;
+  if (n > 0 && in[n - 1] == '=') pad++;
+  if (n > 1 && in[n - 2] == '=') pad++;
+
+  size_t bytes = n / 4 * 3 - pad;
+  if (bytes % 8 != 0) return false;
+
+  memset(w, 0, bytes);
+
+  for (size_t i = 0, k = 0; i < n; i += 4) {
+    uint32_t group = 0;
+
+    for (size_t j = 0; j < 4; j++) {
+      int s = i + j >= n - pad ? 0 : sextet(in[i + j]);
+      if (s < 0) return false;
+      group = group << 6 | s;
+    }
+
+    for (size_t j = 0; j < 3 && k < bytes; j++, k++)
+      w[k / 8] |= (uint64_t)(group >> (16 - 8 * j) & 0xff) << (k % 8 * 8);
+  }
+
+  *len = bytes / 8;
+  return true;
+}
+
+/*
+ * choice sequence
+ */
+struct tape {
+  /* The following must hold:
+   *    During generation => off == len <= cap
+   *    During replay     => off <= len <= cap */
+  size_t off; /* read cursor, next word to read/write */
+  size_t len; /* words recorded */
+  size_t cap; /* capacity in words */
+
+  bool overrun; /* tape exceeded flag */
+  bool replay;  /* replay flag */
+
+  uint64_t  seed; /* seed for the current generation run */
+  uint64_t *w;
+};
+
+static struct tape tinit(size_t capacity, uint64_t *w) {
+  struct tape t = {0};
+  t.cap         = capacity;
+  t.w           = w;
+
+  return t;
+}
+
+/* Rewind tape for replays without affecting the length. */
+static void trewind(struct tape *t) {
+  t->off     = 0;
+  t->overrun = false;
+  t->replay  = true;
+}
+
+/* Seed tape and clear for new trial. */
+static void tseed(struct tape *t, uint64_t seed) {
+  t->off     = 0;
+  t->len     = 0;
+  t->overrun = false;
+  t->replay  = false;
+  t->seed    = seed;
+}
+
+static void tload(struct tape *t, const uint64_t w[], size_t len) {
+  if (t->cap < len) die("attempting to load a tape larger than capacity");
+
+  t->len = len;
+  memcpy(t->w, w, sizeof(uint64_t) * len);
+
+  trewind(t);
+}
+
+/* Set `n` words to `w` starting from `i`. */
+static void tfill(struct tape *t, size_t i, uint64_t w, size_t n) {
+  for (size_t j = i; j < i + n && j < t->len; j++)
+    t->w[j] = w;
+}
+
+/* Remove `n` elements starting at `i`. */
+static void tcut(struct tape *t, size_t i, size_t n) {
+  if (i > t->len) return;
+
+  n = n > t->len - i ? t->len - i : n;
+
+  memmove(t->w + i, t->w + i + n, (t->len - i - n) * sizeof(uint64_t));
+  t->len -= n;
+}
+
+/* Compare tapes in shortlex order. */
+static int tcmp(const struct tape *a, const struct tape *b) {
+  if (a->len != b->len) return a->len > b->len ? 1 : -1;
+
+  for (size_t i = 0; i < a->len; i++)
+    if (a->w[i] != b->w[i]) return a->w[i] > b->w[i] ? 1 : -1;
+
+  return 0;
+}
+
+/* Derive entropy using the word's index in the tape and the seed. */
+static uint64_t tentropy(const struct tape *t) { return mix(t->seed, t->off); }
+
+/* Draw a 64 bit word in [0, n] from the choice sequence tape. `w` is the word
+ * to record, which is typically bounded or mapped by a caller.
+ *
+ * During generation, we write the value to the tape, ensuring that length and
+ * offset are equal.
+ *
+ * During replay, off <= len. Values are read pregenerated from the tape, and
+ * each draw clamps the word in the tape to that draw's bound.
+ *
+ * If we arrive at our tape's capacity during generation, or our offset equals
+ * our tape's length during replay, then we are in an overrun and our tape has
+ * "run out". Once this is the case, we return 0 indefinitely. */
+static uint64_t tchoose(struct tape *t, uint64_t w, uint64_t n) {
+  if (t->off < t->len) {
+    if (t->w[t->off] > n) t->w[t->off] = n;
+    return t->w[t->off++];
+  }
+
+  // Return zero if we reach the end of the tape during generation or replay.
+  if (t->replay || t->len == t->cap) {
+    t->overrun = true;
+    return 0;
+  }
+
+  // During generation, len == off, so we increment
+  // both together.
+  return t->w[t->len++, t->off++] = w;
+}
+
+/*
+ * context
+ */
+
+struct deferral {
+  void (*fn)(void *);
+  void            *ptr;
+  struct deferral *next;
+};
+
+struct scope {
+  struct deferral *head;
+};
+
+static void defer(struct scope *s, void (*fn)(void *), void *ptr) {
+  struct deferral *d = malloc(sizeof(struct deferral));
+
+  if (!d) die("failed to allocate deferral node");
+
+  d->fn  = fn ? fn : free;
+  d->ptr = ptr;
+
+  d->next = s->head;
+  s->head = d;
+}
+
+static void unwind(struct scope s) {
+  while (s.head) {
+    struct deferral *d = s.head;
+    s.head             = d->next;
+
+    d->fn(d->ptr);
+    free(d);
+  }
+}
+
+/* Holds buffer for `invar_note` calls. buf[len] = '\0', and the buffer only
+ * holds full lines (terminated with newline). Truncated means at least one line
+ * was dropped due to overflow. */
+struct notes {
+  size_t len;
+  bool   truncated;
+  char   buf[NOTES_LEN];
+};
+
+static void nclear(struct notes *n) {
+  n->len       = 0;
+  n->buf[0]    = '\0';
+  n->truncated = false;
+}
+
+struct invar_context {
+  struct tape  *t;
+  struct notes *n;
+  struct scope  s;
+};
+
+/* Public context wrapper for scope's defer function */
+void invar_defer(struct invar_context *ctx, void (*fn)(void *), void *ptr) {
+  defer(&ctx->s, fn, ptr);
+}
+
+/*
+ * predicate api
+ */
+static uint64_t bound(uint64_t raw, uint64_t n) {
+  return n == UINT64_MAX ? raw : raw % (n + 1);
+}
+
+/* Proposal in [0, n] for the word at the cursor. */
+static uint64_t uniform(const struct tape *t, uint64_t n) {
+  return bound(tentropy(t), n);
+}
+
+static uint64_t draw(struct tape *t, uint64_t n) {
+  return tchoose(t, uniform(t, n), n);
+}
+
+uint64_t invar_draw_u64(struct invar_context *ctx) {
+  return draw(ctx->t, UINT64_MAX);
+}
+uint32_t invar_draw_u32(struct invar_context *ctx) {
+  return draw(ctx->t, UINT32_MAX);
+}
+uint16_t invar_draw_u16(struct invar_context *ctx) {
+  return draw(ctx->t, UINT16_MAX);
+}
+uint8_t invar_draw_u8(struct invar_context *ctx) {
+  return draw(ctx->t, UINT8_MAX);
+}
+bool invar_draw_bool(struct invar_context *ctx) { return draw(ctx->t, 1); }
+
+/* Weighted coin flip, p should be a value between 0-100. */
+bool invar_draw_bernoulli(struct invar_context *ctx, uint64_t p) {
+  if (p > 100) die("p should be a percentage value in the range [0, 100]");
+  return tchoose(ctx->t, uniform(ctx->t, 99) < p, 1);
+}
+
+int64_t invar_draw_range(struct invar_context *ctx, int64_t min, int64_t max) {
+  if (max < min) die("range must have min <= max");
+
+  return (int64_t)((uint64_t)min + draw(ctx->t, (uint64_t)max - (uint64_t)min));
+}
+
+/* Record 'note' calls into notes buffer in shared memory, which display
+ * counterexamples after shrinking. */
+[[gnu::format(printf, 2, 3)]]
+void invar_note(struct invar_context *ctx, const char *fmt, ...) {
+  struct notes *notes = ctx->n;
+
+  if (!notes || notes->truncated) return;
+
+  va_list args;
+  va_start(args, fmt);
+  int bytes =
+      vsnprintf(notes->buf + notes->len, NOTES_LEN - notes->len, fmt, args);
+  va_end(args);
+
+  if (bytes < 0) die("error printing to notes buffer");
+
+  // If we overflow the buffer, we try to only keep complete lines so we set the
+  // terminator back to its original position and set the truncated flag.
+  if (notes->len + bytes + 2 > NOTES_LEN) {
+    notes->buf[notes->len] = '\0';
+    notes->truncated       = true;
+    return;
+  }
+
+  // vsnprintf will append its own NUL terminator, so we must append a new line
+  // and then a null terminator.
+  notes->len += bytes;
+  notes->buf[notes->len++] = '\n';
+  notes->buf[notes->len]   = '\0';
+}
+
+/*
+ * results
+ */
+
+/*
+ * Struct that holds the results of the predicate and exit information of the
+ * process.
+ */
+struct result {
+  /* Exit statuses for trials to be stored in a result. FAIL and OK must stay
+   * at their indexes of 0 and 1 respectively in order to preserve boolean
+   * indexing.
+   */
+  enum verdict { FAIL, OK, SKIP, ERR } v;
+
+  /* Describes process endings. `PENDING` must be first as it represents the
+   * initial state for run. */
+  enum ending { PENDING, RETURNED, EXITED, SIGNALED } e;
+  int code; // Exit or signal code depending on the value of `e`.
+
+  int iter;    // Index of the current iteration.
+  int skipped; // Counts the amount of discarded trials.
+};
+
+static bool resultcmp(struct result a, struct result b) {
+  return (a.v == b.v) && (a.e == b.e) && (a.code == b.code);
+}
+
+/*
+ * shared memory
+ */
+
+struct shared {
+  struct result r;
+  struct notes  n;
+  struct tape   t;
+
+  uint64_t w[];
+};
+
+static size_t shmsize(size_t capacity) {
+  return sizeof(struct shared) + sizeof(uint64_t) * capacity;
+}
+
+/* Initialize shared memory region. */
+static void *shminit(size_t capacity) {
+
+  char *shm = mmap(NULL, shmsize(capacity), PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+
+  if (shm == MAP_FAILED) die("failed to map shared memory region");
+
+  return shm;
+}
+
+static void shmfree(void *shm, size_t capacity) {
+  if (munmap(shm, shmsize(capacity)))
+    die("failed to unmap shared memory region");
+}
+
+/*
+ * execution
+ */
+
+/* Trial data */
+struct trial {
+  struct shared *shm;
+  struct notes  *n;
+  uint64_t       first;
+
+  const struct invar_property *prop;
+};
+
+typedef enum verdict (*trial_fn)(struct trial *);
+
+/* Isolate function in order to prevent predicates from crashing the runners. */
+static void isolate(trial_fn fn, struct trial *tr) {
+
+  struct result *r = &tr->shm->r;
+
+  fflush(stdout);
+  pid_t cpid = fork();
+
+  if (cpid == 0) {
+    r->v = fn(tr);
+    r->e = RETURNED;
+    exit(EXIT_SUCCESS);
+  }
+
+  if (cpid == -1) die("failed to fork process");
+
+  int   status;
+  pid_t pid;
+  do {
+    pid = waitpid(cpid, &status, 0);
+  } while (pid == -1 && errno == EINTR);
+
+  if (pid == -1) die("failed to read status from child: %s", strerror(errno));
+
+  bool signaled = WIFSIGNALED(status), exited = WIFEXITED(status);
+
+  if (signaled) r->code = WTERMSIG(status);
+  if (exited) r->code = WEXITSTATUS(status);
+
+  // The child process may crash after the predicate has already returned (due
+  // to, say, a leak), so if we notice a signal or nonzero exit code after the
+  // fact, we mark the run as an error, which takes precedence over a regular
+  // predicate failure, to inspect further. If the trials are run inprocess,
+  // leaks are aborted via sanitizer.
+  if (r->e == RETURNED && (signaled || r->code != 0)) r->v = ERR;
+
+  if (r->e == PENDING) {
+    if (signaled) r->e = SIGNALED;
+    if (exited) r->e = EXITED;
+  }
+}
+
+static struct result execute(trial_fn fn, struct trial *tr) {
+
+  const struct invar_property *prop = tr->prop;
+  struct result               *r    = &tr->shm->r;
+
+  *r = (struct result){0};
+
+  if (prop->cfg.inprocess) {
+    r->v = fn(tr);
+    r->e = RETURNED;
+  } else {
+    isolate(fn, tr);
+  }
+
+  return *r;
+}
+
+static bool attempt(struct trial *tr) {
+  const struct invar_property *prop = tr->prop;
+
+  struct invar_context ctx = {
+      .t = &tr->shm->t,
+      .n = tr->n,
+  };
+
+  // Set timeout if configured for property.
+  if (prop->cfg.timeout) alarm(prop->cfg.timeout);
+
+  bool ok = prop->predicate(&ctx);
+
+  alarm(0);
+
+  unwind(ctx.s);
+
+  return ok;
+}
+
+/* Run a single trial at iteration `i`. A trial that overruns the tape is
+ * discarded and reported as SKIP. */
+static enum verdict step(struct trial *tr, int i) {
+  const struct invar_property *prop = tr->prop;
+  struct tape                 *t    = &tr->shm->t;
+  struct result               *r    = &tr->shm->r;
+
+  // Record iteration before execution for crash reporting.
+  r->iter = i;
+  tseed(t, mix(prop->cfg.seed, i));
+
+  bool ok = attempt(tr);
+
+  if (t->overrun) return SKIP;
+
+  return ok;
+}
+
+/* Run predicate based on seed and iterations, returning on first failure for
+ * potential shrinking. */
+static enum verdict run(struct trial *tr) {
+  const struct invar_property *prop = tr->prop;
+  struct result               *r    = &tr->shm->r;
+
+  for (int i = tr->first, passed = 0; passed < prop->cfg.trials; i++) {
+    enum verdict v = step(tr, i);
+
+    // If we discard too many trials, we give up on the property.
+    if (v == SKIP && ++r->skipped == prop->cfg.trials) return SKIP;
+    if (v == FAIL) return FAIL;
+    if (v == OK) passed++;
+  }
+
+  return OK;
+}
+
+static enum verdict replay(struct trial *tr) {
+  struct tape *t = &tr->shm->t;
+
+  trewind(t);
+
+  bool ok = attempt(tr);
+
+  return t->overrun ? SKIP : ok;
+}
+
+/* Replay tape and record `note` statements to buffer. */
+static void exhibit(struct trial *tr) {
+  struct notes *n = &tr->shm->n;
+  nclear(n);
+  tr->n = n;
+
+  execute(replay, tr);
+
+  tr->n = NULL;
+}
+
+static bool isflaky(struct trial *tr, struct result base) {
+  const struct invar_property *prop = tr->prop;
+  struct tape                 *t    = &tr->shm->t;
+
+  bool flaky = false;
+
+  for (int i = 0; i < prop->cfg.replays && !flaky; i++) {
+    struct result a = execute(replay, tr);
+
+    // A deterministic replay should have the same base output and the same
+    // amount of words consumed.
+    flaky = !resultcmp(base, a) || t->off != t->len;
+  }
+
+  return flaky;
+}
+
+/*
+ * shrinking
+ */
+
+struct shrinker {
+  struct trial *tr;
+  struct result base;
+
+  struct tape best;
+  struct tape scratch;
+};
+
+/* Evaluates candidate in shared memory. Accept a candidate if the
+ * outcome matches. If accepted, copy the list in shared memory to our
+ * best buffer, since replay mode clamps all values. */
+static bool consider(struct shrinker *s) {
+  struct tape *t       = &s->tr->shm->t;
+  struct tape *best    = &s->best;
+  struct tape *scratch = &s->scratch;
+
+  if (tcmp(scratch, best) >= 0) return false;
+
+  bool accepted;
+  tload(t, scratch->w, scratch->len);
+  if ((accepted = resultcmp(s->base, execute(replay, s->tr))))
+    // Counterexample is trimmed to what the predicate consumed.
+    tload(best, t->w, t->off);
+
+  return accepted;
+}
+
+/* Attempt to delete chunks of [8, 7, ..., 1] word(s), keeping the
+ * smallest failing tape at a local minimum. */
+static bool delete(struct shrinker *s) {
+  struct tape *best    = &s->best;
+  struct tape *scratch = &s->scratch;
+  size_t       len     = best->len;
+
+  // We only advance i on unsuccessful cuts so that we do not skip words that
+  // were slid into the ith index after a successful cut.
+  for (size_t block = 8; block > 0; block--) {
+    for (size_t i = 0; i < best->len;) {
+      tload(scratch, best->w, best->len);
+      tcut(scratch, i, block);
+      if (!consider(s)) i++;
+    }
+  }
+
+  return len > best->len;
+}
+
+/* Attempt to zero chunks of [8, 7, ...,  1] word(s). */
+static bool zero(struct shrinker *s) {
+  struct tape *best    = &s->best;
+  struct tape *scratch = &s->scratch;
+  bool         zeroed  = false;
+
+  for (size_t block = 8; block > 0; block--) {
+    for (size_t i = 0; i < best->len; i++) {
+      tload(scratch, best->w, best->len);
+      tfill(scratch, i, 0, block);
+      zeroed |= consider(s);
+    }
+  }
+
+  return zeroed;
+}
+
+/* Attempt to reduce words via a binary search which finds the smallest
+ * failing word at a local minimum. */
+static bool reduce(struct shrinker *s) {
+  struct tape *best    = &s->best;
+  struct tape *scratch = &s->scratch;
+  bool         reduced = false;
+
+  for (size_t i = 0; i < best->len; i++) {
+    if (best->w[i] == 0) continue;
+
+    uint64_t hi = best->w[i];
+
+    // binary search for the smallest value of this word that still reproduces
+    // the failure. If failures aren't monotonic in this word, this finds a
+    // local minimum: the value below it doesn't reproduce
+    uint64_t lo = 1;
+    while (lo < hi) {
+      uint64_t mid = lo + (hi - lo) / 2;
+
+      tload(scratch, best->w, best->len);
+      tfill(scratch, i, mid, 1);
+      if (consider(s)) {
+        hi      = mid;
+        reduced = true;
+      } else
+        lo = mid + 1;
+    }
+  }
+
+  return reduced;
+}
+
+static bool (*passes[])(struct shrinker *) = {delete, zero, reduce, NULL};
+
+static void shrink(struct trial *tr, struct result base) {
+  struct tape *t = &tr->shm->t;
+  size_t       n = t->len;
+
+  uint64_t *w = malloc(sizeof(uint64_t) * n * 2);
+  if (!w) die("could not allocate shrink tapes");
+
+  struct shrinker s = {
+      .tr      = tr,
+      .base    = base,
+      .best    = tinit(n, w),
+      .scratch = tinit(n, w + n),
+  };
+  tload(&s.best, t->w, t->len);
+
+  bool shrunk;
+  do {
+    shrunk = false;
+    for (int i = 0; passes[i]; i++)
+      shrunk |= passes[i](&s);
+  } while (shrunk);
+
+  tload(t, s.best.w, s.best.len);
+  free(w);
+}
+
+/*
+ * options
+ */
+
+struct options {
+  char   **patterns; // patterns we are using to filter property
+  bool     single;   // if we are only running one property
+  bool     dump;     // if we are dumping a tape
+  uint64_t first;    // first iteration to run
+
+  struct invar_config env;
+
+  uint64_t *w;
+  size_t    len;
+};
+
+/*
+ * reporting
+ */
+
+struct printer {
+  FILE                 *stream;
+  const char           *cmd;
+  const struct options *o;
+};
+
+static const char *result_str[] = {
+    [FAIL] = "FAIL",
+    [OK]   = "OK",
+    [SKIP] = "SKIP",
+    [ERR]  = "ERR",
+};
+
+#define INDENT 4
+
+[[gnu::format(printf, 4, 5)]]
+static void pfield(const struct printer *pr, char *mark, const char *label,
+                   const char *fmt, ...) {
+  fprintf(pr->stream, "%*s%s%s: ", INDENT + 1, "", label, mark);
+
+  va_list args;
+  va_start(args, fmt);
+  vfprintf(pr->stream, fmt, args);
+  va_end(args);
+
+  fputc('\n', pr->stream);
+}
+
+#define pdetail(printer, label, fmt, ...) \
+  pfield(printer, "", label, fmt __VA_OPT__(, ) __VA_ARGS__)
+
+#define palert(printer, label, fmt, ...) \
+  pfield(printer, "!", label, fmt __VA_OPT__(, ) __VA_ARGS__)
+
+static void phead(const struct printer *pr, const char *name, uint64_t seed,
+                  char **patterns) {
+  if (pr->o->single) return;
+
+  fprintf(pr->stream, "Verifying '%s' (seed: 0x%016" PRIx64, name, seed);
+
+  if (patterns) {
+    fprintf(pr->stream, ", patterns: ");
+
+    const char *sep = "";
+    for (char **pattern = patterns; *pattern; pattern++) {
+      fprintf(pr->stream, "%s%s", sep, *pattern);
+      sep = ", ";
+    }
+  }
+
+  fprintf(pr->stream, ")\n");
+}
+
+static void pnotes(const struct printer *pr, const struct notes *n) {
+
+  const char *p = n->buf;
+  while (*p != '\0') {
+    const char *q = strchr(p, '\n');
+    fprintf(pr->stream, "%*s|  %.*s", INDENT + 1, "", (int)(q - p) + 1, p);
+    p = q + 1;
+  }
+
+  if (n->truncated) fprintf(pr->stream, "%*s|  ...\n", INDENT + 1, "");
+}
+
+static void pstatus(const struct printer *pr, enum verdict v,
+                    const char *name) {
+  const char *str = result_str[v];
+  fprintf(pr->stream, "%-*s %s\n", INDENT, str, name);
+}
+
+static void pdump(const struct printer *pr, const struct tape *t) {
+  char *str = malloc(b64size(t->len) + 1);
+
+  if (!str) die("could not allocate buffer for tape dump");
+
+  b64enc(str, t->w, t->len);
+  fprintf(pr->stream, "%s\n", str);
+
+  free(str);
+}
+
+static void pprop(const struct printer *pr, const struct invar_property *prop,
+                  const struct result *r, const struct shared *shm,
+                  bool flaky) {
+  const struct notes *n = &shm->n;
+  const struct tape  *t = &shm->t;
+
+  pstatus(pr, r->v, prop->name);
+
+  if (r->v == OK) return;
+
+  if (pr->o->w) {
+    if (r->v == SKIP)
+      pdetail(pr, "tape", "loaded, exhausted at word %zu", t->len);
+    else
+      pdetail(pr, "tape", "loaded");
+  } else {
+    if (r->v == FAIL)
+      pdetail(pr, "seed", "0x%016" PRIx64 ", iteration %d", prop->cfg.seed,
+              r->iter);
+    else {
+      pdetail(pr, "seed", "0x%016" PRIx64, prop->cfg.seed);
+
+      if (r->v == SKIP) pdetail(pr, "discards", "%d", r->skipped);
+    }
+  }
+
+  if (flaky) palert(pr, "flaky", "replays did not reproduce");
+
+  if (r->e == SIGNALED)
+    palert(pr, "signal", "%s", strsignal(r->code));
+  else if (r->e == EXITED)
+    palert(pr, "exited", "predicate exited early with code %d", r->code);
+  else if (r->v == ERR)
+    palert(pr, "err",
+           "child exited abnormally after the predicate returned; see stderr");
+
+  if (flaky) return;
+
+  pnotes(pr, n);
+
+  if (pr->o->single || r->v != FAIL) return;
+
+  pdetail(pr, "rerun", "%s %s -s 0x%016" PRIx64 ":%d", pr->cmd, prop->name,
+          prop->cfg.seed, r->iter);
+}
+
+static void psum(const struct printer *pr, int ac[ERR + 1]) {
+  if (pr->o->single) return;
+
+  int passed  = ac[OK];
+  int failed  = ac[FAIL];
+  int skipped = ac[SKIP];
+  int errors  = ac[ERR];
+
+  fprintf(pr->stream, "\n%d passed, %d failed, %d skipped", passed, failed,
+          skipped);
+
+  if (errors) fprintf(pr->stream, ", %d errored", errors);
+
+  fprintf(pr->stream, " (%d properties)\n", passed + failed + skipped + errors);
+}
+
+/*
+ * configuration
+ */
+
+static struct invar_config overlay(struct invar_config base,
+                                   struct invar_config top) {
+#define X(type, name) \
+  if (!top.name) top.name = base.name;
+  INVAR_CONFIG_FIELDS(X)
+#undef X
+  return top;
+}
+
+static const struct invar_config defaults = {
+    .trials   = PROP_DEFAULT_TRIALS,
+    .replays  = PROP_DEFAULT_REPLAYS,
+    .capacity = TAPE_DEFAULT_CAP,
+};
+
+/* env -> prop -> spec -> defaults; then the seed rule. */
+static struct invar_config resolve(const struct invar_property *p,
+                                   const struct invar_config    spec,
+                                   const struct options *o, uint64_t runseed) {
+  struct invar_config c =
+      overlay(defaults, overlay(spec, overlay(p->cfg, o->env)));
+
+  if (o->single && o->env.seed)
+    c.seed = o->env.seed; // -s names this property's seed
+  else if (p->cfg.seed)
+    c.seed = p->cfg.seed; // pinned in the table
+  else
+    c.seed = runseed ^ hash(p->name);
+
+  return c;
+}
+
+static bool cfgvalid(struct invar_config c) {
+  return c.trials > 0 && c.capacity > 0;
+}
+
+/*
+ * selection
+ */
+
+/* Match by globbing the property names. */
+static bool match(const char *pattern, const char *name) {
+  return !fnmatch(pattern, name, 0);
+}
+
+/* Copy matching properties to out (NULL patterns = all). Returns the first
+ * pattern that matched nothing, or NULL. */
+static const char *pick(const struct invar_property *props, char **patterns,
+                        struct invar_property *out) {
+  size_t np = 0;
+  while (patterns && patterns[np])
+    np++;
+  bool hit[np + 1] = {};
+
+  size_t i = 0;
+  for (const struct invar_property *p = props; p->predicate; p++) {
+    bool take = !patterns;
+    for (size_t j = 0; j < np; j++)
+      if (match(patterns[j], p->name)) take = hit[j] = true;
+    if (take) out[i++] = *p;
+  }
+  out[i] = (struct invar_property){0};
+
+  for (size_t j = 0; j < np; j++)
+    if (!hit[j]) return patterns[j];
+  return NULL;
+}
+
+/*
+ * verification
+ */
+
+/* Check a property and return a verdict. */
+static enum verdict check(const struct options        *opts,
+                          const struct invar_property *prop,
+                          const struct printer        *pr) {
+
+  struct shared *shm = shminit(prop->cfg.capacity);
+
+  struct trial tr = {
+      .prop = prop,
+      .shm  = shm,
+
+      .first = opts->first,
+  };
+
+  struct tape *t = &tr.shm->t;
+
+  *t = tinit(prop->cfg.capacity, shm->w);
+
+  struct result base;
+  if (opts->w) {
+    tload(t, opts->w, opts->len);
+    base = execute(replay, &tr);
+  } else
+    base = execute(run, &tr);
+
+  bool flaky = false;
+  if (base.v == FAIL) {
+    flaky = isflaky(&tr, base);
+
+    // If we don't have replays, we don't shrink since we cannot verify if the
+    // predicate is flaky.
+    if (!flaky) {
+      if (prop->cfg.replays > 0) shrink(&tr, base);
+
+      exhibit(&tr);
+    }
+  }
+
+  if (opts->dump) {
+    if (base.v == FAIL && !flaky) pdump(pr, t);
+  } else
+    pprop(pr, prop, &base, shm, flaky);
+
+  shmfree(shm, prop->cfg.capacity);
+
+  return base.v;
+}
+
+/* Verify a specification. */
+static int verify(const char *name, uint64_t seed, struct invar_property *props,
+                  struct options *opts, const struct printer *pr) {
+
+  int ac[ERR + 1] = {0};
+
+  phead(pr, name, seed, opts->patterns);
+
+  for (const struct invar_property *prop = props; prop->predicate != NULL;
+       prop++)
+    ac[check(opts, prop, pr)]++;
+
+  psum(pr, ac);
+
+  return ac[FAIL] || ac[SKIP] || ac[ERR];
+}
+
+/*
+ * cli
+ */
+[[gnu::format(printf, 4, 5)]] [[noreturn]]
+static void usage(FILE *stream, const char *cmd, int code, const char *fmt,
+                  ...) {
+
+  if (fmt) {
+    va_list args;
+    va_start(args, fmt);
+
+    fprintf(stream, "%s: ", cmd);
+    vfprintf(stream, fmt, args);
+    fputc('\n', stream);
+
+    va_end(args);
+  }
+
+  fprintf(stream,
+          "Usage: %s [OPTIONS] [PATTERN...]\n"
+          "  -h | --help                 display this message\n"
+          "\n"
+          "  -s | --seed <hex>[:<num>]   set seed for specification and\n"
+          "                              optionally a specific iteration\n"
+          "  -t | --trials <num>         set trials for specification\n"
+          "  -r | --replays <num>        set replays for specification\n"
+          "\n"
+          "  -d | --dump                 print choice sequence in base64,\n"
+          "                              requires a single property name\n"
+          "  -l | --load <base64>        load choice sequence from base64,\n"
+          "                              cannot be combined with --seed and\n"
+          "                              requires a single property name\n"
+          "\n"
+          "       --no-fork              do not run in a child process\n",
+          cmd);
+
+  exit(code);
+}
+
+static bool uparse(const char *str, uint64_t *out, uintmax_t max,
+                   char delimiter, int base) {
+  if (str == NULL || str[0] == '\0') return false;
+  if (strchr(str, '-') != NULL) return false;
+
+  char *endptr = NULL;
+  errno        = 0;
+  uintmax_t n  = strtoumax(str, &endptr, base);
+
+  if (errno == ERANGE) return false;
+  if (n > max) return false;
+
+  if (*endptr != '\0' && *endptr != delimiter) return false;
+
+  *out = n;
+  return true;
+}
+
+enum opts {
+  OPT_NOFORK = UCHAR_MAX + 1,
+};
+
+static struct options parse(int argc, char *argv[]) {
+
+  struct options opts = {0};
+
+  int         opt;
+  bool        iter = false;
+  const char *tape = NULL;
+
+  struct option long_options[] = {
+      {"seed",    required_argument, NULL, 's'       },
+      {"trials",  required_argument, NULL, 't'       },
+      {"replays", required_argument, NULL, 'r'       },
+      {"dump",    no_argument,       NULL, 'd'       },
+      {"load",    required_argument, NULL, 'l'       },
+      {"no-fork", no_argument,       NULL, OPT_NOFORK},
+      {"help",    no_argument,       NULL, 'h'       },
+      {NULL,      0,                 NULL, 0         },
+  };
+
+  while ((opt = getopt_long(argc, argv, "hs:t:r:dl:", long_options, NULL)) !=
+         -1) {
+    switch (opt) {
+    case OPT_NOFORK:
+      opts.env.inprocess = true;
+      break;
+
+    case 'h':
+      usage(stdout, argv[0], 0, NULL);
+
+    case 's':
+      char delimiter = ':';
+      if (!uparse(optarg, &opts.env.seed, UINT64_MAX, delimiter, 16) ||
+          opts.env.seed == 0)
+        usage(stderr, argv[0], 2, "invalid seed: %s", optarg);
+
+      char *rest = strchr(optarg, delimiter);
+      if (rest) {
+        iter = true;
+        if (!uparse(rest + 1, &opts.first, INT_MAX, 0, 10))
+          usage(stderr, argv[0], 2, "invalid iteration: %s", optarg);
+      }
+
+      break;
+
+    case 't':
+      uint64_t n = 0;
+      if (!uparse(optarg, &n, INT_MAX, 0, 10) || n == 0)
+        usage(stderr, argv[0], 2, "invalid trial count: %s", optarg);
+
+      opts.env.trials = n;
+      break;
+
+    case 'r':
+      uint64_t x = 0;
+      if (!uparse(optarg, &x, INT_MAX, 0, 10) || x < 1)
+        usage(stderr, argv[0], 2, "invalid replay count: %s", optarg);
+
+      opts.env.replays = x;
+      break;
+
+    case 'd':
+      opts.dump = true;
+      break;
+
+    case 'l':
+      tape = optarg;
+      break;
+
+    case '?':
+      usage(stderr, argv[0], 2, NULL);
+
+    default:
+      abort();
+    }
+  }
+
+  if (iter) {
+    opts.env.trials = 1;
+  }
+
+  if (argc - optind == 1 && !strpbrk(argv[optind], "*?[\\")) opts.single = true;
+
+  if (!opts.single && (opts.dump || tape))
+    usage(stderr, argv[0], 2,
+          "dump/load operations require a single property selection");
+
+  if (opts.env.seed && tape)
+    usage(stderr, argv[0], 2, "--load cannot be combined with --seed");
+
+  opts.patterns = optind < argc ? &argv[optind] : NULL;
+
+  // Set up words if loading
+  if (tape) {
+    size_t len = strlen(tape);
+    opts.len   = b64words(len);
+
+    if (!opts.len) usage(stderr, argv[0], 2, "load with no tape");
+
+    opts.w = malloc(sizeof(uint64_t) * opts.len);
+    if (!opts.w) die("could not allocate words buffer");
+
+    if (!b64dec(tape, len, opts.w, &opts.len))
+      usage(stderr, argv[0], 2, "bad base64 string");
+  }
+
+  return opts;
+}
+
+/*
+ * entry
+ */
+
+/* Ensure each specification has a name and at minimum one property, and that
+ * each property has a name, and each property name within a specification is
+ * unique. Return property count. */
+static size_t validate(const struct invar_specification *spec) {
+  size_t len = 0;
+
+  if (!spec->name || !spec->props || !spec->props[0].predicate)
+    die("specification needs a name and at least one property");
+
+  for (const struct invar_property *p = spec->props; p->predicate; p++) {
+    if (!p->name) die("property %td has no name", p - spec->props);
+    len++;
+  }
+
+  for (const struct invar_property *p = spec->props; p->predicate; p++)
+    for (const struct invar_property *q = p + 1; q->predicate; q++)
+      if (!strcmp(p->name, q->name))
+        die("duplicate name in specification: %s", p->name);
+
+  return len;
+}
+
+int invar_entry(const struct invar_specification *spec, int argc,
+                char *argv[]) {
+  size_t         n = validate(spec);
+  struct options o = parse(argc, argv);
+
+  struct invar_property props[n + 1] = {};
+  const char           *unseen       = pick(spec->props, o.patterns, props);
+  if (unseen)
+    usage(stderr, argv[0], 2, "no properties match pattern %s", unseen);
+
+  uint64_t runseed = o.env.seed       ? o.env.seed
+                     : spec->cfg.seed ? spec->cfg.seed
+                                      : getseed();
+  for (struct invar_property *p = props; p->predicate; p++) {
+    p->cfg = resolve(p, spec->cfg, &o, runseed);
+    if (!cfgvalid(p->cfg)) die("configuration for %s is not valid", p->name);
+  }
+
+  if (o.w && o.len > props[0].cfg.capacity)
+    usage(stderr, argv[0], 2, "loaded tape larger than capacity");
+
+  struct printer pr = {
+      .stream = stdout,
+      .cmd    = argv[0],
+      .o      = &o,
+  };
+
+  int rc = verify(spec->name, runseed, props, &o, &pr);
+  free(o.w);
+  return rc;
+}
