@@ -20,7 +20,8 @@ struct vec {
 
 #define vec_is_empty(v) (vec_len((v)) == 0)
 
-#define vec_peek(v) ((v) ? &(v)[vec_len((v)) - 1] : (void)0)
+/* Pointer to the final element, or NULL if the vector is empty */
+#define vec_peek(v) (vec_is_empty((v)) ? NULL : &(v)[vec_len((v)) - 1])
 
 /*
  * Initialize a vector from a null pointer. If a size hint is not provided use
