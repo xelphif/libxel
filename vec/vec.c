@@ -25,9 +25,9 @@ void _vec_init(void **v, size_t n, size_t t) {
   n = n ? n : INIT_ALLOC;
 
   /* Allocate enough for the array header and an initial capacity */
-  *v = malloc(vsize(n, t));
+  struct vec *m = malloc(vsize(n, t));
 
-  struct vec *m = *v;
+  assert(m);
 
   m->used = 0;
   m->allocated = n;
