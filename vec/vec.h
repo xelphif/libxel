@@ -79,11 +79,13 @@ void _vec_grow(void **v, size_t n, size_t t);
  */
 #define vec_remove(v, i)                                                       \
   ({                                                                           \
-    assert(vec_meta((v))->used > (i));                                         \
-    typeof((v)[0]) e = (v)[(i)];                                               \
-    memmove((v) + (i), (v) + (i) + 1,                                          \
-            (--vec_meta((v))->used - (i)) * sizeof(*(v)));                     \
-    e;                                                                         \
+    size_t i_ = (i);                                                           \
+    assert(i_ < vec_meta((v))->used);                                          \
+    typeof(*(v)) e_ = (v)[i_];                                                 \
+    vec_meta((v))->used--;                                                     \
+    memmove((v) + i_, (v) + i_ + 1,                                            \
+            (vec_meta((v))->used - i_) * sizeof(*(v)));                        \
+    e_;                                                                        \
   })
 
 void _vec_shrink_to(void **v, size_t n, size_t t);
