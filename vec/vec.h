@@ -39,7 +39,7 @@ struct vec {
  * INIT_ALLOC.
  */
 void _vec_init(void **v, size_t n, size_t t);
-#define vec_init(v) (_vec_init((void **)(v), 0, sizeof(**(v))))
+#define vec_init(v)      (_vec_init((void **)(v), 0, sizeof(**(v))))
 #define vec_init_n(v, n) (_vec_init((void **)(v), (n), sizeof(**(v))))
 
 void _vec_destroy(void *v);
@@ -120,7 +120,7 @@ void *_vec_extend(void **v, size_t n, size_t t);
  * Extend vector by `n` indeterminate elements. Returns a pointer to the first
  * new element.
  */
-#define vec_extend(v, n)                                                       \
+#define vec_extend(v, n) \
   ((typeof(v))_vec_extend((void **)&(v), (n), sizeof(*(v))))
 
 void *_vec_append(void **v, const void *src, size_t n, size_t t);
@@ -129,7 +129,7 @@ void *_vec_append(void **v, const void *src, size_t n, size_t t);
  * have the same element type, and must not point into the vector itself.
  * Returns a pointer to the first new element.
  */
-#define vec_append(v, src, n)                                                  \
+#define vec_append(v, src, n) \
   ((typeof(v))_vec_append((void **)&(v), (src), (n), sizeof(*(v))))
 
 void *_vec_truncate(void *v, size_t n, size_t t);
@@ -145,7 +145,7 @@ void *_vec_resize(void **v, size_t n, size_t t);
  * Resize length of vector to `n`. Any new elements are indeterminate. Returns a
  * pointer to the final element, or NULL if the vector is empty.
  */
-#define vec_resize(v, n)                                                       \
+#define vec_resize(v, n) \
   ((typeof(v))_vec_resize((void **)&(v), (n), sizeof(*(v))))
 
 /*

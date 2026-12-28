@@ -1,0 +1,8 @@
+BasedOnStyle: LLVM
+AlignConsecutiveDeclarations: Consecutive
+AlignConsecutiveAssignments: Consecutive
+AlignConsecutiveMacros: Consecutive
+AlignArrayOfStructures: Left
+AlignTrailingComments: true
+AlignEscapedNewlines: Left
+AllowShortIfStatementsOnASingleLine: WithoutElse

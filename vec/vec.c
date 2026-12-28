@@ -92,8 +92,8 @@ void _vec_shrink_to(void **v, size_t n, size_t t) {
 void *_vec_extend(void **v, size_t n, size_t t) {
   _vec_grow(v, n, t);
 
-  struct vec *m = vec_meta(*v);
-  size_t len = m->used;
+  struct vec *m   = vec_meta(*v);
+  size_t      len = m->used;
 
   m->used += n;
 
