@@ -621,7 +621,7 @@ INVAR_PROPERTY(init_overflow_halts) {
 
 INVAR_PROPERTY(reserve_overflow_halts) {
   struct handle *h = genvec(ctx);
-  size_t         n = SIZE_MAX - invar_draw_u32(ctx);
+  size_t         n = SIZE_MAX - genindex(ctx, UINT32_MAX);
   if (invar_draw_bool(ctx)) n = SIZE_MAX / sizeof(int) + 1;
 
   invar_note(ctx, "reserve %zu", n);
