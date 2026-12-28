@@ -508,26 +508,35 @@ INVAR_PROPERTY(extend_result) {
   return p == h->v + len;
 }
 
-/* truncate returns the final element, for a result which is not empty. */
-INVAR_PROPERTY(truncate_result) {
-  struct handle *h = genvec(ctx);
-  if (vec_is_empty(h->v)) vec_push(h->v, genelem(ctx));
-
-  size_t n = 1 + genindex(ctx, vec_len(h->v));
-  int   *p = vec_truncate(h->v, n);
-
-  return p == h->v + vec_len(h->v) - 1;
+/* Whether p is the final element of v, or NULL if v is empty. */
+static bool final(int *v, int *p) {
+  return p == (vec_is_empty(v) ? NULL : v + vec_len(v) - 1);
 }
 
-/* resize returns the final element, for a result which is not empty. */
+INVAR_PROPERTY(peek_result) {
+  struct handle *h = genvec(ctx);
+
+  return final(h->v, vec_peek(h->v));
+}
+
+INVAR_PROPERTY(truncate_result) {
+  struct handle *h = genvec(ctx);
+  size_t         n = genindex(ctx, vec_len(h->v) + 1);
+
+  invar_note(ctx, "truncate to %zu", n);
+  int *p = vec_truncate(h->v, n);
+
+  return final(h->v, p);
+}
+
 INVAR_PROPERTY(resize_result) {
   struct handle *h = genvec(ctx);
-  size_t         n = 1 + genindex(ctx, vec_len(h->v) + MAX_CHUNK);
+  size_t         n = genindex(ctx, vec_len(h->v) + MAX_CHUNK);
 
   invar_note(ctx, "resize to %zu", n);
   int *p = vec_resize(h->v, n);
 
-  return p == h->v + n - 1;
+  return vec_len(h->v) == n && final(h->v, p);
 }
 
 /*
@@ -616,6 +625,7 @@ static const struct invar_property props[] = {
     INVAR_PROP(extend_expression),
 
     INVAR_PROP(extend_result),
+    INVAR_PROP(peek_result),
     INVAR_PROP(truncate_result),
     INVAR_PROP(resize_result),
 
