@@ -7,9 +7,8 @@
  * Dynamic array implementation that preserves type safety and array indexing.
  *
  * A vector is a pointer to its first element, and its metadata is stored right
- * before that. It begins as a null pointer, which must be initialized before
- * use. Only vec_len, vec_cap, vec_is_empty, vec_peek, and vec_destroy accept a
- * null vector.
+ * before that. A null pointer is an empty vector with a capacity of zero, and
+ * is how every vector should begin. Nothing is allocated until it grows.
  *
  * - `v` is evaluated more than once, so it must be a variable or a field and
  *   not an expression with side effects. Any other argument is evaluated once.
@@ -37,8 +36,8 @@ struct vec {
 #define vec_peek(v) (vec_is_empty((v)) ? NULL : &(v)[vec_len((v)) - 1])
 
 /*
- * Initialize a vector from a null pointer. If a size hint is not provided use
- * INIT_ALLOC.
+ * Allocate a null vector ahead of time. If a size hint is not provided use
+ * INIT_ALLOC. This is optional, since a null vector is already usable.
  */
 void _vec_init(void **v, size_t n, size_t t);
 #define vec_init(v)      (_vec_init((void **)(v), 0, sizeof(**(v))))
