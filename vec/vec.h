@@ -14,6 +14,9 @@
  *   not an expression with side effects. Any other argument is evaluated once.
  * - Growing or shrinking capacity may move the vector, which invalidates any
  *   pointers to its elements.
+ *
+ * Copyright (c) 2026 Joshua Quiroz
+ * SPDX-License-Identifier: MIT
  */
 
 struct vec {

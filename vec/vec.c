@@ -1,3 +1,8 @@
+/*
+ * Copyright (c) 2026 Joshua Quiroz
+ * SPDX-License-Identifier: MIT
+ */
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
