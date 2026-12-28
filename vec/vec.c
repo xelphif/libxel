@@ -31,37 +31,29 @@ static void *vlast(void *v, size_t t) {
 }
 
 /*
+ * Reallocate vector with a capacity of exactly `n`. A null vector is allocated
+ * and starts out empty.
+ */
+static void setcap(void **v, size_t n, size_t t) {
+  struct vec *m = realloc(*v ? vec_meta(*v) : NULL, vsize(n, t));
+
+  vec_assert(m);
+
+  if (!*v) m->used = 0;
+  m->allocated = n;
+
+  // point to the first element in the array to preserve indexing
+  *v = m + 1;
+}
+
+/*
  * Initialize a new vector from a null pointer.
  * If the size hint `n` is not provided, use INIT_ALLOC.
  */
 void _vec_init(void **v, size_t n, size_t t) {
   vec_assert(!*v);
 
-  n = n ? n : INIT_ALLOC;
-
-  /* Allocate enough for the array header and an initial capacity */
-  struct vec *m = malloc(vsize(n, t));
-
-  vec_assert(m);
-
-  m->used      = 0;
-  m->allocated = n;
-
-  /* Point to the first element in the array to preserve indexing */
-  *v = m + 1;
-}
-
-/*
- * Reallocate vector with a capacity of exactly `n`.
- */
-static void setcap(void **v, size_t n, size_t t) {
-  struct vec *m = realloc(vec_meta(*v), vsize(n, t));
-
-  vec_assert(m);
-
-  m->allocated = n;
-
-  *v = m + 1;
+  setcap(v, n ? n : INIT_ALLOC, t);
 }
 
 /*
