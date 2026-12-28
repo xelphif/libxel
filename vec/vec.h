@@ -35,14 +35,6 @@ struct vec {
 /* Pointer to the final element, or NULL if the vector is empty */
 #define vec_peek(v) (vec_is_empty((v)) ? NULL : &(v)[vec_len((v)) - 1])
 
-/*
- * Allocate a null vector ahead of time. If a size hint is not provided use
- * INIT_ALLOC. This is optional, since a null vector is already usable.
- */
-void _vec_init(void **v, size_t n, size_t t);
-#define vec_init(v)      (_vec_init((void **)(v), 0, sizeof(**(v))))
-#define vec_init_n(v, n) (_vec_init((void **)(v), (n), sizeof(**(v))))
-
 void _vec_destroy(void *v);
 /* Free vector and set it to null. If it is already null, this is a no-op */
 #define vec_destroy(v) (_vec_destroy((void *)(v)), (v) = NULL)
@@ -50,7 +42,7 @@ void _vec_destroy(void *v);
 void _vec_grow(void **v, size_t n, size_t t);
 /*
  * Grow capacity to fit at least `n` more elements. If they already fit, this is
- * a no-op.
+ * a no-op. Use this on a null vector to allocate it with a specific size.
  * Panics if the new capacity is too large to allocate.
  */
 #define vec_reserve(v, n) (_vec_grow((void **)&(v), (n), sizeof(*(v))))

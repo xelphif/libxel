@@ -4,8 +4,6 @@
 
 #include "vec.h"
 
-#define INIT_ALLOC 16
-
 void _vec_panic(const char *expr, const char *file, int line) {
   fprintf(stderr, "%s:%d: vec: panic: %s\n", file, line, expr);
   abort();
@@ -44,16 +42,6 @@ static void setcap(void **v, size_t n, size_t t) {
 
   // point to the first element in the array to preserve indexing
   *v = m + 1;
-}
-
-/*
- * Initialize a new vector from a null pointer.
- * If the size hint `n` is not provided, use INIT_ALLOC.
- */
-void _vec_init(void **v, size_t n, size_t t) {
-  vec_assert(!*v);
-
-  setcap(v, n ? n : INIT_ALLOC, t);
 }
 
 /*

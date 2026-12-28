@@ -103,14 +103,14 @@ static size_t genindex(struct invar_context *ctx, size_t max) {
   }
 }
 
-/* Construct a vector by pushing, starting from either a null vector or a size
- * hint. Small hints make |s| = c common. */
+/* Construct a vector by pushing, starting from either a null vector or a
+ * reserved one. Small capacities make |s| = c common. */
 static INVAR_GENERATOR(struct handle *, genvec) {
   struct handle *h = malloc(sizeof(struct handle));
   h->v             = NULL;
 
   if (invar_draw_bool(ctx))
-    vec_init_n(&h->v, (size_t)invar_draw_range(ctx, 0, 8));
+    vec_reserve(h->v, (size_t)invar_draw_range(ctx, 0, 8));
   invar_defer(ctx, hfree, h);
 
   for (int i = 0; i < MAX_INIT && invar_draw_bernoulli(ctx, 85); i++)
@@ -296,13 +296,13 @@ INVAR_PROPERTY(model_agrees) {
  * Properties: laws
  */
 
-/* A hint is a lower bound on capacity, and the vector starts empty. */
-INVAR_PROPERTY(init_empty) {
+/* Reserving on a null vector allocates it, and leaves it empty. */
+INVAR_PROPERTY(reserve_null) {
   size_t         n = invar_draw_range(ctx, 0, 100);
   struct handle *h = malloc(sizeof(struct handle));
   h->v             = NULL;
 
-  vec_init_n(&h->v, n);
+  vec_reserve(h->v, n);
   invar_defer(ctx, hfree, h);
 
   return vec_is_empty(h->v) && vec_cap(h->v) >= n;
@@ -418,7 +418,7 @@ INVAR_PROPERTY(push_zero_capacity) {
   struct handle *h = malloc(sizeof(struct handle));
   h->v             = NULL;
 
-  vec_init(&h->v);
+  vec_reserve(h->v, 1);
   invar_defer(ctx, hfree, h);
 
   vec_shrink_to_fit(h->v);
@@ -592,11 +592,6 @@ static bool halts(void (*fn)(int *, size_t), int *v, size_t n) {
   return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
 
-static void do_init(int *, size_t n) {
-  int *v = NULL;
-  vec_init_n(&v, n);
-}
-
 static void do_pop(int *v, size_t) { (void)vec_pop(v); }
 static void do_insert(int *v, size_t i) { vec_insert(v, i, 0); }
 static void do_remove(int *v, size_t i) { (void)vec_remove(v, i); }
@@ -624,13 +619,6 @@ INVAR_PROPERTY(remove_past_end_halts) {
 }
 
 /* A capacity whose size in bytes does not fit in size_t must be refused. */
-INVAR_PROPERTY(init_overflow_halts) {
-  size_t n = SIZE_MAX / sizeof(int) + 1 + invar_draw_u32(ctx);
-  invar_note(ctx, "init with %zu", n);
-
-  return halts(do_init, NULL, n);
-}
-
 INVAR_PROPERTY(reserve_overflow_halts) {
   struct handle *h = genvec(ctx);
   size_t         n = SIZE_MAX - genindex(ctx, UINT32_MAX);
@@ -645,7 +633,7 @@ static const struct invar_property props[] = {
     INVAR_PROP(gen_valid),
     INVAR_PROP(model_agrees, .trials = 1000),
 
-    INVAR_PROP(init_empty),
+    INVAR_PROP(reserve_null),
     INVAR_PROP(push_pop),
     INVAR_PROP(insert_remove),
     INVAR_PROP(remove_insert),
@@ -672,7 +660,6 @@ static const struct invar_property props[] = {
     INVAR_PROP(pop_empty_halts),
     INVAR_PROP(insert_past_end_halts),
     INVAR_PROP(remove_past_end_halts),
-    INVAR_PROP(init_overflow_halts),
     // The timeout must outlast the alarm in halts, and a hang shrinks slowly.
     INVAR_PROP(reserve_overflow_halts, .timeout = 2, .replays = -1),
     {0},
