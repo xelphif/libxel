@@ -25,7 +25,7 @@ static size_t vsize(size_t n, size_t t) {
  * Pointer to the final element, or NULL if there is none.
  */
 static void *vlast(void *v, size_t t) {
-  size_t len = vec_meta(v)->used;
+  size_t len = vec_len(v);
 
   return len ? (char *)v + (len - 1) * t : NULL;
 }
@@ -58,17 +58,16 @@ void _vec_init(void **v, size_t n, size_t t) {
 
 /*
  * Grow vector to fit `n` more elements, if necessary. Doubling keeps a push
- * amortized, unless it is still not enough (e.g. when starting from a capacity
- * of zero).
+ * amortized, and adding `n` covers a capacity of zero.
  */
 void _vec_grow(void **v, size_t n, size_t t) {
-  struct vec *m = vec_meta(*v);
+  size_t cap = vec_cap(*v);
 
-  if (n <= m->allocated - m->used) return;
+  if (n <= cap - vec_len(*v)) return;
 
-  vec_assert(n <= SIZE_MAX - m->allocated * 2);
+  vec_assert(n <= SIZE_MAX - cap * 2);
 
-  setcap(v, m->allocated * 2 + n, t);
+  setcap(v, cap * 2 + n, t);
 }
 
 /*
@@ -89,6 +88,9 @@ void _vec_shrink_to(void **v, size_t n, size_t t) {
  */
 void *_vec_extend(void **v, size_t n, size_t t) {
   _vec_grow(v, n, t);
+
+  // still null if there was nothing to add
+  if (!*v) return NULL;
 
   struct vec *m   = vec_meta(*v);
   size_t      len = m->used;
@@ -113,11 +115,11 @@ void *_vec_truncate(void *v, size_t n, size_t t) {
  * Set length to `n`, returning the final element.
  */
 void *_vec_resize(void **v, size_t n, size_t t) {
-  size_t len = vec_meta(*v)->used;
+  size_t len = vec_len(*v);
 
   if (n > len) _vec_grow(v, n - len, t);
 
-  vec_meta(*v)->used = n;
+  if (*v) vec_meta(*v)->used = n;
 
   return vlast(*v, t);
 }

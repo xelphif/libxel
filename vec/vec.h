@@ -80,7 +80,7 @@ void _vec_grow(void **v, size_t n, size_t t);
   ({                                                    \
     size_t       i_ = (i);                              \
     typeof(*(v)) e_ = (e);                              \
-    vec_assert(i_ <= vec_meta((v))->used);              \
+    vec_assert(i_ <= vec_len((v)));                     \
     vec_reserve((v), 1);                                \
     memmove((v) + i_ + 1, (v) + i_,                     \
             (vec_meta((v))->used - i_) * sizeof(*(v))); \
