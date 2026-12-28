@@ -33,7 +33,7 @@ struct model {
 
 static struct model snapshot(int *v) {
   struct model m = {.len = vec_len(v), .cap = vec_cap(v)};
-  memcpy(m.s, v, m.len * sizeof(int));
+  if (v) memcpy(m.s, v, m.len * sizeof(int));
   return m;
 }
 
@@ -103,19 +103,21 @@ static size_t genindex(struct invar_context *ctx, size_t max) {
   }
 }
 
-/* Construct a vector by pushing. Small size hints make |s| = c common. */
+/* Construct a vector by pushing, starting from either a null vector or a size
+ * hint. Small hints make |s| = c common. */
 static INVAR_GENERATOR(struct handle *, genvec) {
   struct handle *h = malloc(sizeof(struct handle));
   h->v             = NULL;
 
-  vec_init_n(&h->v, (size_t)invar_draw_range(ctx, 0, 8));
+  if (invar_draw_bool(ctx))
+    vec_init_n(&h->v, (size_t)invar_draw_range(ctx, 0, 8));
   invar_defer(ctx, hfree, h);
 
   for (int i = 0; i < MAX_INIT && invar_draw_bernoulli(ctx, 85); i++)
     vec_push(h->v, genelem(ctx));
 
-  invar_note(ctx, "vector with length %zu, capacity %zu", vec_len(h->v),
-             vec_cap(h->v));
+  invar_note(ctx, "%s with length %zu, capacity %zu",
+             h->v ? "vector" : "null vector", vec_len(h->v), vec_cap(h->v));
 
   return h;
 }
@@ -425,18 +427,32 @@ INVAR_PROPERTY(push_zero_capacity) {
   return vec_len(h->v) == 1 && valid(h->v) && h->v[0] == 1;
 }
 
-/* Operations which accept a null vector treat it as empty. */
+/* A null vector is empty, and stays null until there is something to store. */
 INVAR_PROPERTY(null_is_empty) {
   int *v = NULL;
-  vec_init(&v);
 
-  vec_destroy(v);
-  if (v) return false;
-  vec_destroy(v);
+  vec_reserve(v, 0);
+  vec_shrink_to_fit(v);
+  vec_clear(v);
+  vec_append(v, NULL, 0);
 
-  int *p = vec_peek(v);
+  bool ok = !vec_extend(v, 0) && !vec_resize(v, 0) && !vec_truncate(v, 0);
+  int *p  = vec_peek(v);
 
-  return vec_is_empty(v) && vec_cap(v) == 0 && !p;
+  return ok && !v && !p && vec_is_empty(v) && vec_cap(v) == 0;
+}
+
+/* Destroying leaves a null vector, which can be destroyed or used again. */
+INVAR_PROPERTY(destroy_is_null) {
+  struct handle *h = genvec(ctx);
+
+  vec_destroy(h->v);
+  if (h->v) return false;
+  vec_destroy(h->v);
+
+  vec_push(h->v, 1);
+
+  return vec_len(h->v) == 1 && h->v[0] == 1;
 }
 
 /*
@@ -640,6 +656,7 @@ static const struct invar_property props[] = {
     // Draws nothing, so one trial is exhaustive and there is nothing to shrink.
     INVAR_PROP(push_zero_capacity, .trials = 1, .replays = -1),
     INVAR_PROP(null_is_empty, .trials = 1),
+    INVAR_PROP(destroy_is_null),
 
     INVAR_PROP(push_expression),
     INVAR_PROP(append_expression),
