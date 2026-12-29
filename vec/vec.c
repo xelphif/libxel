@@ -101,6 +101,22 @@ void *_vec_truncate(void *v, size_t n, size_t t) {
 }
 
 /*
+ * Move element at `i` to the end of the vector, shifting the elements after it
+ * to the left.
+ */
+void _vec_rotate(void *v, size_t i, size_t t) {
+  vec_assert(i < vec_len(v));
+
+  char *src = (char *)v + i * t;
+  char *end = vlast(v, t);
+  char  e[t];
+
+  memcpy(e, src, t);
+  memmove(src, src + t, end - src);
+  memcpy(end, e, t);
+}
+
+/*
  * Set length to `n`, returning the final element.
  */
 void *_vec_resize(void **v, size_t n, size_t t) {

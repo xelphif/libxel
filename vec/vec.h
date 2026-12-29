@@ -81,21 +81,13 @@ void _vec_grow(void **v, size_t n, size_t t);
     (v)[i_] = e_;                                       \
   } while (0)
 
+void _vec_rotate(void *v, size_t i, size_t t);
 /*
  * Remove element at index `i` and shift remaining elements to the left. Return
  * removed element.
  * Panics if `i` is greater than or equal to the length of the vector.
  */
-#define vec_remove(v, i)                                \
-  ({                                                    \
-    size_t i_ = (i);                                    \
-    vec_assert(i_ < vec_len((v)));                      \
-    typeof(*(v)) e_ = (v)[i_];                          \
-    vec_meta((v))->used--;                              \
-    memmove((v) + i_, (v) + i_ + 1,                     \
-            (vec_meta((v))->used - i_) * sizeof(*(v))); \
-    e_;                                                 \
-  })
+#define vec_remove(v, i) (_vec_rotate((v), (i), sizeof(*(v))), vec_pop((v)))
 
 void _vec_shrink_to(void **v, size_t n, size_t t);
 /*
