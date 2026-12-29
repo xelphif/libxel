@@ -1,5 +1,13 @@
+/*
+ * Copyright (c) 2026 Joshua Quiroz
+ * SPDX-License-Identifier: MIT
+ */
+
 #ifndef INVAR_H
 #define INVAR_H
+
+/* Projects hold a copy of invar, so this tells which one they have. */
+#define INVAR_VERSION "0.1.0"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -14,8 +22,9 @@
  *   capacity:   maximum words a tape can record
  *   inprocess:  whether or not to run without forking a child process
  *   timeout:    in seconds, the amount of time to timeout a child if it hangs
- *               during a run. Note that using this in combination with
- *               inprocess (no-fork) will interrupt the entire harness.
+ *               during a trial, deferred functions included. Note that using
+ *               this in combination with inprocess (no-fork) will interrupt the
+ *               entire harness.
  */
 #define INVAR_CONFIG_FIELDS(X) \
   X(uint64_t, seed)            \
@@ -45,6 +54,22 @@ void invar_note(struct invar_context *ctx, const char *fmt, ...);
  * NULL for the fn argument defaults to free(ptr) */
 void invar_defer(struct invar_context *ctx, void (*fn)(void *), void *ptr);
 
+/* Expect signal `sig` to end the predicate from here on, e.g. SIGABRT for an
+ * operation that must panic. The trial passes if it does, and fails if the
+ * predicate returns or ends in any other way. Call this right before the
+ * operation, so that an earlier signal is still a failure.
+ *
+ * SIGSEGV is weak evidence that an operation was refused, since it may as well
+ * have gone out of bounds. SIGALRM is reserved for timeouts.
+ *
+ * This requires a child process, so it does not work with inprocess. Note that
+ * sanitizers replace some signals with their own report, and that they abort as
+ * well when given abort_on_error=1. */
+void invar_expect(struct invar_context *ctx, int sig);
+
+/* Allocate zeroed memory that is freed after the trial. */
+void *invar_alloc(struct invar_context *ctx, size_t size);
+
 /*
  * property: a predicate that must hold true for all generated inputs.
  */
@@ -62,6 +87,17 @@ struct invar_property {
  */
 #define INVAR_PROPERTY(name) \
   static bool name(struct invar_context *ctx [[maybe_unused]])
+
+/* Fail the property if `expr` is false, and note which expression it was. Can
+ * be used in a predicate, or in any function that returns bool and has a `ctx`.
+ */
+#define INVAR_CHECK(expr)                         \
+  do {                                            \
+    if (!(expr)) {                                \
+      invar_note(ctx, "check failed: %s", #expr); \
+      return false;                               \
+    }                                             \
+  } while (0)
 
 /* Define a property in the property table. Function name is stringized, and
  * config parameter can be passed as variable args. */
@@ -85,21 +121,48 @@ struct invar_property {
   type name(struct invar_context *ctx [[maybe_unused]] __VA_OPT__(, ) \
                 __VA_ARGS__)
 
-/* Modulo draws over the range of each type. If a tape is exhausted, drawing
- * returns 0. */
+/* Draw over the range of each type. If a tape is exhausted, drawing returns 0.
+ *
+ * Draws are not uniform. Wide ranges, including those of invar_draw_range,
+ * favor their lowest and highest values. */
 uint8_t  invar_draw_u8(struct invar_context *ctx);
 uint16_t invar_draw_u16(struct invar_context *ctx);
 uint32_t invar_draw_u32(struct invar_context *ctx);
 uint64_t invar_draw_u64(struct invar_context *ctx);
 bool     invar_draw_bool(struct invar_context *ctx);
 
+int8_t  invar_draw_i8(struct invar_context *ctx);
+int16_t invar_draw_i16(struct invar_context *ctx);
+int32_t invar_draw_i32(struct invar_context *ctx);
+int64_t invar_draw_i64(struct invar_context *ctx);
+
 /* Weighted coin flip, p should be a value between 0-100, aborts otherwise. */
 bool invar_draw_bernoulli(struct invar_context *ctx, uint64_t p);
 
-/* Draw in [min, max]. Aborts if min > max.
- * TODO: modify draw_range to be monotonic over ranges with negative integers.
+/* Whether to add another element to a structure that holds `i` of them, never
+ * exceeding `max`. Lengths are limited to a part of `max` that grows over the
+ * first three quarters of the trials, and are equally likely up to there. Since
+ * each element comes with a draw of its own, the shrinker can remove any of
+ * them.
+ *
+ *   for (size_t i = 0; invar_draw_more(ctx, i, 100); i++)
+ *     push(stack, invar_draw_u8(ctx));
  */
+bool invar_draw_more(struct invar_context *ctx, size_t i, size_t max);
+
+/* Draw in [min, max]. Shrinks towards zero, or towards the bound closest to it
+ * if zero is not in range. Aborts if min > max. */
 int64_t invar_draw_range(struct invar_context *ctx, int64_t min, int64_t max);
+
+/* Draw a finite double in [min, max]. Shrinks towards zero as invar_draw_range
+ * does, and prefers whole numbers, then halves, and so on. Aborts if either
+ * bound is not finite or if min > max. */
+double invar_draw_float(struct invar_context *ctx, double min, double max);
+
+/* Draw an element of an array, which must not be a pointer. Requires a `ctx`.
+ */
+#define INVAR_PICK(array) \
+  ((array)[invar_draw_range(ctx, 0, sizeof(array) / sizeof(*(array)) - 1)])
 
 /*
  * specification: full definition of the properties of an object.
