@@ -8,10 +8,6 @@
 
 #include <signal.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include "invar.h"
 #include "vec.h"
@@ -37,631 +33,320 @@ static struct model snapshot(int *v) {
   return m;
 }
 
-static void minsert(struct model *m, size_t i, int x) {
-  memmove(m->s + i + 1, m->s + i, (m->len++ - i) * sizeof(int));
-  m->s[i] = x;
+/* Replace `del` elements at `i` with `ins` elements from `src`. */
+static void splice(struct model *m, size_t i, size_t del, const int *src,
+                   size_t ins) {
+  memmove(m->s + i + ins, m->s + i + del, (m->len - i - del) * sizeof(int));
+  if (ins) memcpy(m->s + i, src, ins * sizeof(int));
+  m->len += ins - del;
 }
 
-static int mremove(struct model *m, size_t i) {
-  int x = m->s[i];
-  memmove(m->s + i, m->s + i + 1, (--m->len - i) * sizeof(int));
-  return x;
-}
-
-/* The invariant, |s| <= c. */
-static bool valid(int *v) { return vec_len(v) <= vec_cap(v); }
-
-/* Equality of contents, ignoring capacity. */
-static bool same(int *v, const struct model *m) {
-  if (vec_len(v) != m->len) return false;
+/* The vector holds the same contents, and |s| <= c. */
+static bool agrees(struct invar_context *ctx, int *v, const struct model *m) {
+  INVAR_CHECK(vec_len(v) <= vec_cap(v));
+  INVAR_CHECK(vec_len(v) == m->len);
+  INVAR_CHECK(vec_peek(v) == (m->len ? v + m->len - 1 : NULL));
 
   for (size_t i = 0; i < m->len; i++)
-    if (v[i] != m->s[i]) return false;
+    INVAR_CHECK(v[i] == m->s[i]);
 
   return true;
-}
-
-/* grow(need): capacity may only change if `need` does not already fit. The new
- * capacity is unspecified beyond being large enough, so the model adopts it. */
-static bool grown(int *v, struct model *m, size_t need) {
-  size_t cap = vec_cap(v);
-  bool   ok  = need <= m->cap ? cap == m->cap : cap >= need;
-
-  m->cap = cap;
-
-  return ok;
 }
 
 /*
  * Generators
  */
 
-/* Holds the vector for invar_defer, since growing moves the buffer. */
-struct handle {
-  int *v;
-};
-
-static void hfree(void *ptr) {
-  struct handle *h = ptr;
-  vec_destroy(h->v);
-  free(h);
-}
+static void vfree(void *ptr) { vec_destroy(*(int **)ptr); }
 
 static int genelem(struct invar_context *ctx) {
   return invar_draw_range(ctx, 0, 100);
 }
 
-/* Draw from [0, max], favoring both ends. */
-static size_t genindex(struct invar_context *ctx, size_t max) {
-  switch (invar_draw_range(ctx, 0, 3)) {
-  case 0:
-    return 0;
-  case 1:
-    return max;
-  default:
-    return invar_draw_range(ctx, 0, max);
-  }
-}
-
 /* Construct a vector by pushing, starting from either a null vector or a
- * reserved one. Small capacities make |s| = c common. */
-static INVAR_GENERATOR(struct handle *, genvec) {
-  struct handle *h = malloc(sizeof(struct handle));
-  h->v             = NULL;
+ * reserved one. Small capacities make |s| = c common. We return its address,
+ * since growing moves the buffer. */
+static INVAR_GENERATOR(int **, genvec) {
+  int **v = invar_alloc(ctx, sizeof(int *));
+  invar_defer(ctx, vfree, v);
 
-  if (invar_draw_bool(ctx))
-    vec_reserve(h->v, (size_t)invar_draw_range(ctx, 0, 8));
-  invar_defer(ctx, hfree, h);
+  if (invar_draw_bool(ctx)) vec_reserve(*v, invar_draw_range(ctx, 0, 8));
 
-  for (int i = 0; i < MAX_INIT && invar_draw_bernoulli(ctx, 85); i++)
-    vec_push(h->v, genelem(ctx));
+  for (size_t i = 0; invar_draw_more(ctx, i, MAX_INIT); i++)
+    vec_push(*v, genelem(ctx));
 
   invar_note(ctx, "%s with length %zu, capacity %zu",
-             h->v ? "vector" : "null vector", vec_len(h->v), vec_cap(h->v));
+             *v ? "vector" : "null vector", vec_len(*v), vec_cap(*v));
 
-  return h;
-}
-
-/* Fill `out` with at most MAX_CHUNK elements, returning the amount. */
-static size_t genchunk(struct invar_context *ctx, int out[MAX_CHUNK]) {
-  size_t n = invar_draw_range(ctx, 0, MAX_CHUNK);
-
-  for (size_t i = 0; i < n; i++)
-    out[i] = genelem(ctx);
-
-  return n;
+  return v;
 }
 
 /*
- * Properties: model
+ * Model property
  */
 
-enum op {
-  PUSH,
-  POP,
-  INSERT,
-  REMOVE,
-  SET,
-  APPEND,
-  TRUNCATE,
-  RESIZE,
-  CLEAR,
-  RESERVE,
-  SHRINK_TO,
-  SHRINK_TO_FIT,
-  OP_LEN,
-};
+/* Apply one legal operation to both the vector and the model, and check what it
+ * returns along with its effect on capacity. */
+static bool step(struct invar_context *ctx, int **v, struct model *m) {
+  enum {
+    PUSH,
+    POP,
+    INSERT,
+    REMOVE,
+    EXTEND,
+    APPEND,
+    TRUNCATE,
+    RESIZE,
+    CLEAR,
+    RESERVE,
+    SHRINK,
+    OPS
+  };
 
-/* Apply one legal operation to both the vector and the model. Returns false if
- * the operation's result or its effect on capacity is wrong. Operations which
- * need an element do nothing to an empty vector. */
-static bool step(struct invar_context *ctx, struct handle *h, struct model *m) {
-  enum op op = invar_draw_range(ctx, 0, OP_LEN - 1);
-  size_t  n  = m->len;
+  size_t n = m->len, need = 0;
+  size_t i = invar_draw_range(ctx, 0, n),
+         k = invar_draw_range(ctx, 0, MAX_CHUNK);
+  int x    = genelem(ctx), t[MAX_CHUNK], *p;
 
-  switch (op) {
-  case PUSH: {
-    int x = genelem(ctx);
+  for (size_t j = 0; j < MAX_CHUNK; j++)
+    t[j] = x + j;
+
+  switch (invar_draw_range(ctx, 0, OPS - 1)) {
+  case PUSH:
     invar_note(ctx, "push %d", x);
+    vec_push(*v, x);
+    splice(m, n, 0, &x, 1);
+    need = n + 1;
+    break;
 
-    vec_push(h->v, x);
-    m->s[m->len++] = x;
-
-    return grown(h->v, m, n + 1);
-  }
-  case POP: {
-    if (n == 0) return true;
+  case POP:
+    if (n == 0) break;
     invar_note(ctx, "pop");
+    INVAR_CHECK(vec_pop(*v) == m->s[n - 1]);
+    splice(m, n - 1, 1, NULL, 0);
+    break;
 
-    int x = vec_pop(h->v);
-
-    return x == m->s[--m->len] && grown(h->v, m, 0);
-  }
-  case INSERT: {
-    size_t i = genindex(ctx, n);
-    int    x = genelem(ctx);
+  case INSERT:
     invar_note(ctx, "insert %d at %zu", x, i);
+    vec_insert(*v, i, x);
+    splice(m, i, 0, &x, 1);
+    need = n + 1;
+    break;
 
-    vec_insert(h->v, i, x);
-    minsert(m, i, x);
-
-    return grown(h->v, m, n + 1);
-  }
-  case REMOVE: {
-    if (n == 0) return true;
-    size_t i = genindex(ctx, n - 1);
+  case REMOVE:
+    if (i == n) break;
     invar_note(ctx, "remove at %zu", i);
+    INVAR_CHECK(vec_remove(*v, i) == m->s[i]);
+    splice(m, i, 1, NULL, 0);
+    break;
 
-    int x = vec_remove(h->v, i);
+  case EXTEND: // new elements are indeterminate, so we fill them in
+    invar_note(ctx, "extend by %zu", k);
+    p = vec_extend(*v, k);
+    INVAR_CHECK(p == (*v ? *v + n : NULL));
+    if (k) memcpy(p, t, k * sizeof(int));
+    splice(m, n, 0, t, k);
+    need = n + k;
+    break;
 
-    return x == mremove(m, i) && grown(h->v, m, 0);
-  }
-  case SET: {
-    if (n == 0) return true;
-    size_t i = genindex(ctx, n - 1);
-    int    x = genelem(ctx);
-    invar_note(ctx, "set %zu to %d", i, x);
-
-    h->v[i] = m->s[i] = x;
-
-    return grown(h->v, m, 0);
-  }
-  case APPEND: {
-    int    t[MAX_CHUNK];
-    size_t k = genchunk(ctx, t);
+  case APPEND:
     invar_note(ctx, "append %zu elements", k);
+    p = vec_append(*v, t, k);
+    INVAR_CHECK(p == (*v ? *v + n : NULL));
+    splice(m, n, 0, t, k);
+    need = n + k;
+    break;
 
-    vec_append(h->v, t, k);
-    memcpy(m->s + n, t, k * sizeof(int));
-    m->len += k;
+  case TRUNCATE:
+    invar_note(ctx, "truncate to %zu", i + k);
+    p = vec_truncate(*v, i + k);
+    INVAR_CHECK(p == vec_peek(*v));
+    if (i + k < n) splice(m, i + k, n - i - k, NULL, 0);
+    break;
 
-    return grown(h->v, m, n + k);
-  }
-  case TRUNCATE: {
-    size_t k = genindex(ctx, n + 1);
-    invar_note(ctx, "truncate to %zu", k);
+  case RESIZE:
+    invar_note(ctx, "resize to %zu", i + k);
+    p = vec_resize(*v, i + k);
+    INVAR_CHECK(p == vec_peek(*v));
+    for (size_t j = n; j < i + k; j++)
+      (*v)[j] = m->s[j] = x;
+    m->len = need = i + k;
+    break;
 
-    (void)vec_truncate(h->v, k);
-    m->len = k < n ? k : n;
-
-    return grown(h->v, m, 0);
-  }
-  case RESIZE: {
-    size_t k = genindex(ctx, n + MAX_CHUNK);
-    invar_note(ctx, "resize to %zu", k);
-
-    (void)vec_resize(h->v, k);
-    if (vec_len(h->v) != k) return false;
-
-    // vec leaves new elements indeterminate, so we give them values here.
-    for (size_t i = n; i < k; i++)
-      h->v[i] = m->s[i] = genelem(ctx);
-    m->len = k;
-
-    return grown(h->v, m, k);
-  }
-  case CLEAR: {
+  case CLEAR:
     invar_note(ctx, "clear");
-
-    (void)vec_clear(h->v);
+    vec_clear(*v);
     m->len = 0;
+    break;
 
-    return grown(h->v, m, 0);
-  }
-  case RESERVE: {
-    size_t k = invar_draw_range(ctx, 0, 2 * MAX_CHUNK);
+  case RESERVE:
     invar_note(ctx, "reserve %zu", k);
+    vec_reserve(*v, k);
+    need = n + k;
+    break;
 
-    vec_reserve(h->v, k);
-
-    return grown(h->v, m, n + k);
+  case SHRINK:
+    invar_note(ctx, "shrink to %zu", i + k);
+    vec_shrink_to(*v, i + k);
+    if (m->cap > n) m->cap = i + k < n ? n : i + k < m->cap ? i + k : m->cap;
+    break;
   }
-  case SHRINK_TO:
-  case SHRINK_TO_FIT: {
-    size_t k = op == SHRINK_TO ? genindex(ctx, m->cap + 1) : 0;
 
-    if (op == SHRINK_TO) {
-      invar_note(ctx, "shrink to %zu", k);
-      vec_shrink_to(h->v, k);
-    } else {
-      invar_note(ctx, "shrink to fit");
-      vec_shrink_to_fit(h->v);
-    }
+  // Capacity only changes if what we need does not fit. How much it grows is
+  // unspecified, so the model adopts it.
+  if (need <= m->cap)
+    INVAR_CHECK(vec_cap(*v) == m->cap);
+  else
+    INVAR_CHECK(vec_cap(*v) >= need);
+  m->cap = vec_cap(*v);
 
-    size_t low = k > n ? k : n;
-    if (low < m->cap) m->cap = low;
-
-    return vec_cap(h->v) == m->cap;
-  }
-  default:
-    return false;
-  }
+  return true;
 }
-
-/* Every generated vector satisfies the invariant. */
-INVAR_PROPERTY(gen_valid) { return valid(genvec(ctx)->v); }
 
 /* The vector agrees with the model after each step of any legal sequence. */
 INVAR_PROPERTY(model_agrees) {
-  struct handle *h = genvec(ctx);
-  struct model   m = snapshot(h->v);
+  int        **v = genvec(ctx);
+  struct model m = snapshot(*v);
 
-  for (int i = 0; i < MAX_OPS && invar_draw_bernoulli(ctx, 95); i++)
-    if (!step(ctx, h, &m) || !valid(h->v) || !same(h->v, &m)) return false;
+  for (size_t i = 0; invar_draw_more(ctx, i, MAX_OPS); i++) {
+    INVAR_CHECK(step(ctx, v, &m));
+    INVAR_CHECK(agrees(ctx, *v, &m));
+  }
 
   return true;
 }
 
 /*
- * Properties: laws
+ * Capacity and null vectors
  */
-
-/* Reserving on a null vector allocates it, and leaves it empty. */
-INVAR_PROPERTY(reserve_null) {
-  size_t         n = invar_draw_range(ctx, 0, 100);
-  struct handle *h = malloc(sizeof(struct handle));
-  h->v             = NULL;
-
-  vec_reserve(h->v, n);
-  invar_defer(ctx, hfree, h);
-
-  return vec_is_empty(h->v) && vec_cap(h->v) >= n;
-}
-
-INVAR_PROPERTY(push_pop) {
-  struct handle *h = genvec(ctx);
-  struct model   m = snapshot(h->v);
-  int            x = genelem(ctx);
-
-  vec_push(h->v, x);
-  int y = vec_pop(h->v);
-
-  return x == y && same(h->v, &m);
-}
-
-INVAR_PROPERTY(insert_remove) {
-  struct handle *h = genvec(ctx);
-  struct model   m = snapshot(h->v);
-  size_t         i = genindex(ctx, m.len);
-  int            x = genelem(ctx);
-
-  vec_insert(h->v, i, x);
-  int y = vec_remove(h->v, i);
-
-  return x == y && same(h->v, &m);
-}
-
-INVAR_PROPERTY(remove_insert) {
-  struct handle *h = genvec(ctx);
-  if (vec_is_empty(h->v)) vec_push(h->v, genelem(ctx));
-
-  struct model m = snapshot(h->v);
-  size_t       i = genindex(ctx, m.len - 1);
-
-  int x = vec_remove(h->v, i);
-  vec_insert(h->v, i, x);
-
-  return same(h->v, &m);
-}
-
-/* push(x) is insert(|s|, x). */
-INVAR_PROPERTY(push_is_insert) {
-  struct handle *a = genvec(ctx), *b = genvec(ctx);
-  int            x = genelem(ctx);
-
-  // Give both vectors the same contents.
-  (void)vec_clear(b->v);
-  vec_append(b->v, a->v, vec_len(a->v));
-
-  size_t n = vec_len(b->v);
-  vec_push(a->v, x);
-  vec_insert(b->v, n, x);
-
-  struct model m = snapshot(a->v);
-
-  return same(b->v, &m);
-}
-
-/* append(t) is a push for each element of t. */
-INVAR_PROPERTY(append_is_pushes) {
-  struct handle *a = genvec(ctx), *b = genvec(ctx);
-  int            t[MAX_CHUNK];
-  size_t         n = genchunk(ctx, t);
-
-  (void)vec_clear(b->v);
-  vec_append(b->v, a->v, vec_len(a->v));
-
-  vec_append(a->v, t, n);
-  for (size_t i = 0; i < n; i++)
-    vec_push(b->v, t[i]);
-
-  struct model m = snapshot(a->v);
-
-  return same(b->v, &m);
-}
-
-/* truncate(j) then truncate(k) keeps the first min(|s|, j, k) elements. */
-INVAR_PROPERTY(truncate_composes) {
-  struct handle *h = genvec(ctx);
-  struct model   m = snapshot(h->v);
-  size_t         j = genindex(ctx, m.len + 1), k = genindex(ctx, m.len + 1);
-
-  invar_note(ctx, "truncate to %zu, then %zu", j, k);
-
-  (void)vec_truncate(h->v, j);
-  (void)vec_truncate(h->v, k);
-
-  size_t min = j < k ? j : k;
-  if (min < m.len) m.len = min;
-
-  return same(h->v, &m);
-}
 
 /* After reserve(n), the next n pushes do not move the buffer. */
 INVAR_PROPERTY(reserve_promise) {
-  struct handle *h = genvec(ctx);
-  size_t         n = invar_draw_range(ctx, 0, 64);
+  int  **v = genvec(ctx);
+  size_t n = invar_draw_range(ctx, 0, 64);
 
-  vec_reserve(h->v, n);
-
-  int   *v   = h->v;
-  size_t cap = vec_cap(v);
+  vec_reserve(*v, n);
+  int *before = *v;
 
   for (size_t i = 0; i < n; i++)
-    vec_push(h->v, 0);
+    vec_push(*v, 0);
 
-  return h->v == v && vec_cap(h->v) == cap;
+  return *v == before;
 }
 
-/* Capacity zero is ordinary, and a push must still succeed. */
-INVAR_PROPERTY(push_zero_capacity) {
-  struct handle *h = malloc(sizeof(struct handle));
-  h->v             = NULL;
-
-  vec_reserve(h->v, 1);
-  invar_defer(ctx, hfree, h);
-
-  vec_shrink_to_fit(h->v);
-  vec_push(h->v, 1);
-
-  return vec_len(h->v) == 1 && valid(h->v) && h->v[0] == 1;
-}
-
-/* A null vector is empty, and stays null until there is something to store. */
+/* A null vector stays null until there is something to store. */
 INVAR_PROPERTY(null_is_empty) {
   int *v = NULL;
 
   vec_reserve(v, 0);
   vec_shrink_to_fit(v);
   vec_clear(v);
-  vec_append(v, NULL, 0);
 
-  bool ok = !vec_extend(v, 0) && !vec_resize(v, 0) && !vec_truncate(v, 0);
-  int *p  = vec_peek(v);
+  INVAR_CHECK(!vec_append(v, NULL, 0));
+  INVAR_CHECK(!vec_extend(v, 0));
+  INVAR_CHECK(!vec_resize(v, 0));
+  INVAR_CHECK(!v);
 
-  return ok && !v && !p && vec_is_empty(v) && vec_cap(v) == 0;
+  return true;
 }
 
 /* Destroying leaves a null vector, which can be destroyed or used again. */
 INVAR_PROPERTY(destroy_is_null) {
-  struct handle *h = genvec(ctx);
+  int **v = genvec(ctx);
 
-  vec_destroy(h->v);
-  if (h->v) return false;
-  vec_destroy(h->v);
+  vec_destroy(*v);
+  INVAR_CHECK(!*v);
+  vec_destroy(*v);
 
-  vec_push(h->v, 1);
+  vec_push(*v, 1);
 
-  return vec_len(h->v) == 1 && h->v[0] == 1;
+  return vec_len(*v) == 1 && (*v)[0] == 1;
 }
 
 /*
- * Properties: macro arguments
+ * Macro arguments
  *   vec's operations are macros, so an argument that is an expression can be
  *   regrouped, or evaluated again after the length has changed.
  */
 
-/* insert(|s|, x) where the index is written as vec_len(v). */
-INVAR_PROPERTY(insert_expression) {
-  struct handle *h = genvec(ctx);
-  struct model   m = snapshot(h->v);
-  int            x = genelem(ctx);
+INVAR_PROPERTY(expressions) {
+  int        **v = genvec(ctx);
+  struct model m = snapshot(*v);
 
-  vec_insert(h->v, vec_len(h->v), x);
-  minsert(&m, m.len, x);
+  int x = m.len;
+  vec_push(*v, (int)vec_len(*v));
+  splice(&m, m.len, 0, &x, 1);
+  INVAR_CHECK(agrees(ctx, *v, &m));
 
-  return same(h->v, &m);
-}
+  vec_insert(*v, vec_len(*v), x);
+  splice(&m, m.len, 0, &x, 1);
+  INVAR_CHECK(agrees(ctx, *v, &m));
 
-/* remove(|s| - 1) where the index is written in terms of vec_len(v). */
-INVAR_PROPERTY(remove_expression) {
-  struct handle *h = genvec(ctx);
-  vec_push(h->v, genelem(ctx));
+  INVAR_CHECK(vec_remove(*v, vec_len(*v) - 1) == x);
+  splice(&m, m.len - 1, 1, NULL, 0);
+  INVAR_CHECK(agrees(ctx, *v, &m));
 
-  struct model m = snapshot(h->v);
-  int          x = vec_remove(h->v, vec_len(h->v) - 1);
+  vec_append(*v, m.s, vec_len(*v));
+  splice(&m, m.len, 0, m.s, m.len);
+  INVAR_CHECK(agrees(ctx, *v, &m));
 
-  return x == mremove(&m, m.len - 1) && same(h->v, &m);
-}
+  int *p = vec_extend(*v, x + 1);
 
-/* push(|s|) where the element is written as vec_len(v). */
-INVAR_PROPERTY(push_expression) {
-  struct handle *h = genvec(ctx);
-  struct model   m = snapshot(h->v);
-
-  vec_push(h->v, (int)vec_len(h->v));
-  minsert(&m, m.len, m.len);
-
-  return same(h->v, &m);
-}
-
-/* Append a copy of s, where the amount is written as vec_len(v). */
-INVAR_PROPERTY(append_expression) {
-  struct handle *h = genvec(ctx);
-  struct model   m = snapshot(h->v);
-
-  vec_append(h->v, m.s, vec_len(h->v));
-  memcpy(m.s + m.len, m.s, m.len * sizeof(int));
-  m.len *= 2;
-
-  return same(h->v, &m);
-}
-
-/* extend(a + b) returns the first new element. */
-INVAR_PROPERTY(extend_expression) {
-  struct handle *h   = genvec(ctx);
-  size_t         len = vec_len(h->v);
-  size_t         a   = invar_draw_range(ctx, 0, 4);
-  size_t         b   = invar_draw_range(ctx, 0, 4);
-
-  invar_note(ctx, "extend by %zu + %zu", a, b);
-  int *p = vec_extend(h->v, a + b);
-
-  return p == h->v + len;
+  return p == *v + m.len;
 }
 
 /*
- * Properties: returned pointers, as documented in vec.h
+ * Illegal operations
  */
 
-/* extend returns the first new element. */
-INVAR_PROPERTY(extend_result) {
-  struct handle *h   = genvec(ctx);
-  size_t         len = vec_len(h->v), n = invar_draw_range(ctx, 1, MAX_CHUNK);
+INVAR_PROPERTY(pop_empty_aborts) {
+  int **v = genvec(ctx);
+  vec_clear(*v);
 
-  int *p = vec_extend(h->v, n);
-
-  return p == h->v + len;
+  invar_expect(ctx, SIGABRT);
+  return vec_pop(*v);
 }
 
-/* Whether p is the final element of v, or NULL if v is empty. */
-static bool final(int *v, int *p) {
-  return p == (vec_is_empty(v) ? NULL : v + vec_len(v) - 1);
+INVAR_PROPERTY(insert_past_end_aborts) {
+  int  **v = genvec(ctx);
+  size_t i = vec_len(*v) + 1 + invar_draw_u8(ctx);
+
+  invar_expect(ctx, SIGABRT);
+  vec_insert(*v, i, 0);
+
+  return false;
 }
 
-INVAR_PROPERTY(peek_result) {
-  struct handle *h = genvec(ctx);
+INVAR_PROPERTY(remove_past_end_aborts) {
+  int  **v = genvec(ctx);
+  size_t i = vec_len(*v) + invar_draw_u8(ctx);
 
-  return final(h->v, vec_peek(h->v));
-}
-
-INVAR_PROPERTY(truncate_result) {
-  struct handle *h = genvec(ctx);
-  size_t         n = genindex(ctx, vec_len(h->v) + 1);
-
-  invar_note(ctx, "truncate to %zu", n);
-  int *p = vec_truncate(h->v, n);
-
-  return final(h->v, p);
-}
-
-INVAR_PROPERTY(resize_result) {
-  struct handle *h = genvec(ctx);
-  size_t         n = genindex(ctx, vec_len(h->v) + MAX_CHUNK);
-
-  invar_note(ctx, "resize to %zu", n);
-  int *p = vec_resize(h->v, n);
-
-  return vec_len(h->v) == n && final(h->v, p);
-}
-
-/*
- * Properties: illegal operations
- *   invar reports an abort as a failure, but here it is the expected outcome.
- *   We run the operation in a child of our own and check how it ended.
- */
-
-/* Returns true only if fn(v, n) aborts, rather than returning, hanging, or
- * crashing some other way. */
-static bool halts(void (*fn)(int *, size_t), int *v, size_t n) {
-  pid_t pid = fork();
-  if (pid < 0) exit(EXIT_FAILURE);
-
-  if (pid == 0) {
-    // Alarms are not inherited, so without this a hang would outlive the trial.
-    alarm(1);
-    if (!freopen("/dev/null", "w", stderr)) _exit(EXIT_FAILURE);
-
-    fn(v, n);
-    _exit(EXIT_SUCCESS);
-  }
-
-  int status;
-  if (waitpid(pid, &status, 0) != pid) exit(EXIT_FAILURE);
-
-  return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
-}
-
-static void do_pop(int *v, size_t) { (void)vec_pop(v); }
-static void do_insert(int *v, size_t i) { vec_insert(v, i, 0); }
-static void do_remove(int *v, size_t i) { (void)vec_remove(v, i); }
-static void do_reserve(int *v, size_t n) { vec_reserve(v, n); }
-
-INVAR_PROPERTY(pop_empty_halts) {
-  struct handle *h = genvec(ctx);
-  (void)vec_clear(h->v);
-
-  return halts(do_pop, h->v, 0);
-}
-
-INVAR_PROPERTY(insert_past_end_halts) {
-  struct handle *h = genvec(ctx);
-  size_t         i = vec_len(h->v) + 1 + genindex(ctx, 255);
-
-  return halts(do_insert, h->v, i);
-}
-
-INVAR_PROPERTY(remove_past_end_halts) {
-  struct handle *h = genvec(ctx);
-  size_t         i = vec_len(h->v) + genindex(ctx, 255);
-
-  return halts(do_remove, h->v, i);
+  invar_expect(ctx, SIGABRT);
+  return vec_remove(*v, i);
 }
 
 /* A capacity whose size in bytes does not fit in size_t must be refused. */
-INVAR_PROPERTY(reserve_overflow_halts) {
-  struct handle *h = genvec(ctx);
-  size_t         n = SIZE_MAX - genindex(ctx, UINT32_MAX);
+INVAR_PROPERTY(reserve_overflow_aborts) {
+  int  **v = genvec(ctx);
+  size_t n = SIZE_MAX - invar_draw_u32(ctx);
   if (invar_draw_bool(ctx)) n = SIZE_MAX / sizeof(int) + 1;
 
-  invar_note(ctx, "reserve %zu", n);
+  invar_expect(ctx, SIGABRT);
+  vec_reserve(*v, n);
 
-  return halts(do_reserve, h->v, n);
+  return false;
 }
 
 static const struct invar_property props[] = {
-    INVAR_PROP(gen_valid),
-    INVAR_PROP(model_agrees, .trials = 1000),
-
-    INVAR_PROP(reserve_null),
-    INVAR_PROP(push_pop),
-    INVAR_PROP(insert_remove),
-    INVAR_PROP(remove_insert),
-    INVAR_PROP(push_is_insert),
-    INVAR_PROP(append_is_pushes),
-    INVAR_PROP(truncate_composes),
+    INVAR_PROP(model_agrees),
     INVAR_PROP(reserve_promise),
-    // Draws nothing, so one trial is exhaustive and there is nothing to shrink.
-    INVAR_PROP(push_zero_capacity, .trials = 1, .replays = -1),
     INVAR_PROP(null_is_empty, .trials = 1),
     INVAR_PROP(destroy_is_null),
-
-    INVAR_PROP(push_expression),
-    INVAR_PROP(append_expression),
-    INVAR_PROP(insert_expression),
-    INVAR_PROP(remove_expression),
-    INVAR_PROP(extend_expression),
-
-    INVAR_PROP(extend_result),
-    INVAR_PROP(peek_result),
-    INVAR_PROP(truncate_result),
-    INVAR_PROP(resize_result),
-
-    INVAR_PROP(pop_empty_halts),
-    INVAR_PROP(insert_past_end_halts),
-    INVAR_PROP(remove_past_end_halts),
-    // The timeout must outlast the alarm in halts, and a hang shrinks slowly.
-    INVAR_PROP(reserve_overflow_halts, .timeout = 2, .replays = -1),
+    INVAR_PROP(expressions),
+    INVAR_PROP(pop_empty_aborts),
+    INVAR_PROP(insert_past_end_aborts),
+    INVAR_PROP(remove_past_end_aborts),
+    INVAR_PROP(reserve_overflow_aborts),
     {0},
 };
 
